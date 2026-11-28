@@ -45,7 +45,7 @@ export async function ownerCommit(overlay: string, message: string, branch = "ma
     cpSync(overlay, dir, { recursive: true });
     await gitOk(["add", "-A"], dir);
     await gitOk(["commit", "-q", "-m", message], dir, env);
-    await gitOk(["push", "-q", "origin", `HEAD:refs/heads/${branch}`], dir, env);
+    await gitOk(["push", "-q", "--no-verify", "origin", `HEAD:refs/heads/${branch}`], dir, env);
     return await gitOk(["rev-parse", "HEAD"], dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });

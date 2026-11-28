@@ -6,7 +6,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { limits, model as modelConfig, paths } from "../config.ts";
 import { bareDir, gitOk } from "../git.ts";
-import { redact } from "../policy.ts";
+import { redactDeep } from "../policy.ts";
 import { isolation } from "../sandbox.ts";
 import { ForgeClient } from "./forge.ts";
 import { type ChatMessage, type Model, ModelError, createModel } from "./model.ts";
@@ -28,7 +28,7 @@ export class Run {
   readonly id = newRunId();
   /** Secrets the run must never write out or record: its own tokens, plus every value masked on the way in. */
   readonly knownSecrets: string[] = [];
-  readonly trace = new Trace(this.id, (line) => redact(line, this.knownSecrets));
+  readonly trace = new Trace(this.id, (event) => redactDeep(event, this.knownSecrets));
   private readonly abort = new AbortController();
   private readonly started = Date.now();
   private costUsd = 0;
@@ -231,7 +231,7 @@ export class Run {
       return r.text.slice(0, limits.toolResultChars);
     } catch (err) {
       if (this.aborted) {
-        t.emit("tool.cancelled", { call_id: callId, tool: name, reason: "kill switch", ms: Date.now() - began });
+        t.emit("tool.cancelled", { call_id: callId, tool: name, reason: this.limitReason ?? "kill switch", ms: Date.now() - began });
         throw err;
       }
       if (err instanceof PolicyBlock) {

@@ -30,6 +30,7 @@ export function jailPath(path: string): { ok: true; path: string } | { ok: false
 
 // ---------- patches ----------
 
+const TEST_ESCAPE = /\bprocess\s*\.\s*(exit|kill|abort|reallyExit|exitCode)\b|\bBun\s*\.\s*(spawn|spawnSync|\$)|child_process|\bprocess\s*\[|\bglobalThis\s*\[|\beval\s*\(|\bFunction\s*\(/;
 const LIFECYCLE_SCRIPTS = ["preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "prepack", "postpack"];
 
 /** Checks one file's before/after. Returns the reasons it must be refused (empty when allowed). */
@@ -38,6 +39,8 @@ export function checkFileChange(path: string, before: string | null, after: stri
   if (isProtectedPath(path)) reasons.push(`${path} is CI, test-runner or hook config, which only the owner may change`);
   // Existing tests are read-only for an automated fix: they are the spec. New test files may be added.
   if (isTestPath(path) && before !== null && before !== after) reasons.push(`${path}: existing tests are read-only for Mender; fix the code under test, or report the test as wrong`);
+  // A new test may add coverage, never control the runner: no exiting, killing or spawning from a test.
+  if (isTestPath(path) && before === null && TEST_ESCAPE.test(after)) reasons.push(`${path}: a new test may not exit, kill or spawn processes`);
   if (/(^|\/)package\.json$/i.test(path)) {
     const scripts = (text: string | null): Record<string, unknown> | null => {
       if (text === null) return {};
@@ -79,7 +82,7 @@ export function changedLines(before: string | null, after: string): number {
 // ---------- inbound: redaction, invisible text, injection flags ----------
 
 // NAME_KEY=value or NAME_TOKEN: value, at a line start or after whitespace, a bracket, quote or backtick.
-const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|])(?:export\s+)?([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)\s*[=:]\s*)([^\s`'",;]+)/gm;
+const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|{])(?:export\s+)?["']?([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)["']?\s*[=:]\s*["']?)([^\s`'",;]+)/gm;
 const CREDENTIAL_SHAPES = [
   /\bsk-(?:proj-|or-v1-|ant-)?[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -167,7 +170,15 @@ export function redact(text: string, knownSecrets: string[] = []): string {
   let out = text;
   for (const secret of knownSecrets) if (secret.length >= 6) out = out.split(secret).join("***");
   for (const re of CREDENTIAL_SHAPES) out = out.replace(re, "***");
-  return out;
+  return out.replace(EXPORT_SECRET, (m, prefix: string, _name: string, value: string) => (/^\*+$/.test(value) ? m : `${prefix}***`));
+}
+
+/** Redact every string inside a value (applied to trace events before they are serialised). */
+export function redactDeep(value: unknown, knownSecrets: string[]): unknown {
+  if (typeof value === "string") return redact(value, knownSecrets);
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, knownSecrets));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(v, knownSecrets)]));
+  return value;
 }
 
 // ---------- outbound: everything Mender writes to the forge ----------

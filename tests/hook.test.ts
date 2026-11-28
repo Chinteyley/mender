@@ -63,7 +63,7 @@ test("mender can push a mender/* branch, but not force-push it", async () => {
 test("mender cannot change or delete an existing test, or add test-runner config", async () => {
   await gitOk(["reset", "-q", "--hard", "origin/mender/fix"], work);
   await commit("a.test.ts", 'test("a", () => { /* emptied */ });\n');
-  expect((await git(["push", "origin", "HEAD:refs/heads/mender/fix"], work, mender)).err).toContain("changing existing test file a.test.ts");
+  expect((await git(["push", "origin", "HEAD:refs/heads/mender/fix"], work, mender)).err).toContain("changing or deleting existing test file a.test.ts");
   await gitOk(["reset", "-q", "--hard", "origin/mender/fix"], work);
   await commit("bunfig.toml", '[test]\npreload = ["./a.ts"]\n');
   expect((await git(["push", "origin", "HEAD:refs/heads/mender/fix"], work, mender)).err).toContain("bunfig.toml is refused");

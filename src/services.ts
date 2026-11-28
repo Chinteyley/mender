@@ -1,6 +1,6 @@
 // Starts and stops the two local processes (forge, Mender) for the CLI and the
 // Trap Pack harness, with their logs prefixed in one terminal.
-import { AGENT_URL, FORGE_URL } from "./config.ts";
+import { AGENT_PORT, AGENT_URL, FORGE_PORT, FORGE_URL } from "./config.ts";
 import { loadTokens } from "./tokens.ts";
 
 export interface Services {
@@ -45,8 +45,13 @@ async function isUp(url: string) {
 
 /** Refuse to start over a server that is already running (it would answer our health check with the wrong sandbox). */
 export async function assertPortsFree() {
-  for (const [name, url] of [["forge", FORGE_URL], ["Mender", AGENT_URL]] as const) {
+  for (const [name, url, port] of [["forge", FORGE_URL, FORGE_PORT], ["Mender", AGENT_URL, AGENT_PORT]] as const) {
     if (await isUp(`${url}/healthz`)) throw new Error(`${name} is already running at ${url}: stop it first (Ctrl+C in its terminal), or set FORGE_PORT / MENDER_PORT`);
+    try {
+      Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response() }).stop(true);
+    } catch {
+      throw new Error(`port ${port} (${name}) is taken by another program: free it, or set ${name === "forge" ? "FORGE_PORT" : "MENDER_PORT"}`);
+    }
   }
 }
 

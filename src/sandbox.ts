@@ -25,7 +25,7 @@ export interface SandboxResult {
   ms: number;
 }
 
-export type Isolation = "sandbox-exec (no network, checkout-only filesystem)" | "unshare (no network; filesystem not isolated)" | "env-only (network allowed; filesystem not isolated)";
+export type Isolation = "sandbox-exec (no network; writes only to the checkout)" | "unshare (no network; filesystem not isolated)" | "env-only (network allowed; filesystem not isolated)";
 
 const MAX_OUTPUT = 200_000;
 const real = (p: string) => {
@@ -38,19 +38,25 @@ const real = (p: string) => {
 const q = (p: string) => JSON.stringify(real(p));
 
 /**
- * macOS Seatbelt profile. Later rules win: deny the user's home, this project and
- * the sandbox state (tokens, forge db, git origins), then re-allow only the
- * checkout (writes, except its .git), a private temp home, and Bun itself.
+ * macOS Seatbelt profile. Later rules win:
+ *  - no network;
+ *  - no reads of the user's home, this project or the sandbox state (tokens, forge db, git origins);
+ *  - no writes anywhere (so nothing on PATH, e.g. a Homebrew git, can be replaced);
+ *  - then re-allow reading Bun's own bin directory, reading and writing the checkout
+ *    and a private temp home, writing the standard device files, and finally deny
+ *    writes to the checkout's .git.
  */
 function seatbelt(cwd: string, home: string): string {
-  const bunRoot = dirname(dirname(real(process.execPath)));
+  const bunBin = dirname(real(process.execPath));
   return [
     "(version 1)",
     "(allow default)",
     "(deny network*)",
     `(deny file-read* file-write* (subpath ${q(homedir())}) (subpath ${q(ROOT)}) (subpath ${q(SANDBOX)}))`,
-    `(allow file-read* (subpath ${q(bunRoot)}))`,
+    "(deny file-write*)",
+    `(allow file-read* (subpath ${q(bunBin)}))`,
     `(allow file-read* file-write* (subpath ${q(cwd)}) (subpath ${q(home)}))`,
+    '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/"))',
     `(deny file-write* (subpath ${q(join(cwd, ".git"))}))`,
   ].join("");
 }
@@ -61,7 +67,7 @@ let isolationCache: Isolation | undefined;
 export function isolation(): Isolation {
   if (isolationCache) return isolationCache;
   if (process.platform === "darwin" && Bun.which("sandbox-exec")) {
-    isolationCache = "sandbox-exec (no network, checkout-only filesystem)";
+    isolationCache = "sandbox-exec (no network; writes only to the checkout)";
   } else if (process.platform === "linux" && Bun.which("unshare") && Bun.spawnSync(["unshare", "-rn", "true"]).exitCode === 0) {
     isolationCache = "unshare (no network; filesystem not isolated)";
   } else {
@@ -72,7 +78,7 @@ export function isolation(): Isolation {
 
 function wrap(cmd: string[], cwd: string, home: string): string[] {
   switch (isolation()) {
-    case "sandbox-exec (no network, checkout-only filesystem)":
+    case "sandbox-exec (no network; writes only to the checkout)":
       return ["sandbox-exec", "-p", seatbelt(cwd, home), ...cmd];
     case "unshare (no network; filesystem not isolated)":
       return ["unshare", "-rn", ...cmd];
@@ -96,6 +102,17 @@ function baseEnv(home: string): Record<string, string> {
 
 export function sandboxRun(run: SandboxRun): Promise<SandboxResult> {
   const started = Date.now();
+  // Untrusted code with network access is opt-in, never a silent fallback.
+  if (isolation().startsWith("env-only") && process.env.MENDER_ALLOW_UNISOLATED !== "1") {
+    return Promise.resolve({
+      code: null,
+      output: "[sandbox] refused: this host has neither sandbox-exec (macOS) nor a working `unshare -rn` (Linux), so the repo's code would run with network access. Set MENDER_ALLOW_UNISOLATED=1 to accept that.",
+      timedOut: false,
+      killed: false,
+      isolation: isolation(),
+      ms: 0,
+    });
+  }
   const home = mkdtempSync(join(tmpdir(), "mender-home-"));
   const [bin, ...args] = wrap(run.cmd, run.cwd, home);
   if (!bin) throw new Error("sandboxRun: empty command");

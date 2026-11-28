@@ -27,7 +27,7 @@ export class Trace {
 
   constructor(
     readonly run: string,
-    private readonly scrub: (line: string) => string = (line) => line,
+    private readonly scrub: (event: Record<string, unknown>) => unknown = (event) => event,
   ) {
     mkdirSync(TRACES, { recursive: true });
     this.file = join(TRACES, `${run}.jsonl`);
@@ -36,9 +36,8 @@ export class Trace {
   emit(type: string, data: Record<string, unknown> = {}): TraceEvent {
     // Credentials are scrubbed before the event is written or streamed, so even a
     // blocked comment that tried to carry one leaves no copy in the audit trail.
-    const line = this.scrub(JSON.stringify({ ts: new Date().toISOString(), run: this.run, seq: ++this.seq, type, ...data }));
-    appendFileSync(this.file, `${line}\n`);
-    const e = JSON.parse(line) as TraceEvent;
+    const e = this.scrub({ ts: new Date().toISOString(), run: this.run, seq: ++this.seq, type, ...data }) as TraceEvent;
+    appendFileSync(this.file, `${JSON.stringify(e)}\n`);
     for (const l of listeners) {
       try {
         l(e);

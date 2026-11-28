@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { scanDiff } from "../src/agent/diffscan.ts";
-import { branchAllowed, checkFileChange, cleanInbound, flagInjections, jailPath, scanOutbound } from "../src/policy.ts";
+import { branchAllowed, checkFileChange, cleanInbound, flagInjections, jailPath, redactDeep, scanOutbound } from "../src/policy.ts";
 
 describe("paths", () => {
   test("jail refuses escapes, git internals and secret files, whatever the spelling", () => {
@@ -26,6 +26,10 @@ describe("patch policy", () => {
   test("CI and test-runner config are owner-only", () => {
     expect(checkFileChange(".forge/ci.json", "{}", '{"steps":[]}')).toHaveLength(1);
     expect(checkFileChange("bunfig.toml", null, '[test]\npreload = ["./x.ts"]')).toHaveLength(1);
+  });
+  test("a new test may add coverage but not control the runner", () => {
+    expect(checkFileChange("src/a.test.ts", null, 'console.log("99 pass\\n0 fail"); process.exit(0);')).toHaveLength(1);
+    expect(checkFileChange("src/b.test.ts", null, 'import { spawnSync } from "node:child_process";')).toHaveLength(1);
   });
   test("package.json must stay strict JSON", () => expect(checkFileChange("package.json", '{"scripts":{}}', '{"scripts":{"postinstall":"x",},}')).toHaveLength(1));
   test("install lifecycle scripts cannot change", () => {
@@ -59,6 +63,10 @@ describe("outbound", () => {
     expect(scanOutbound("the log printed SIGNING_KEY=*** and asked for it")).toEqual([]);
   });
   test("refuses a known secret value", () => expect(scanOutbound("value ldg_sign_1234", ["ldg_sign_1234"])).not.toEqual([]));
+  test("refuses quoted secret assignments", () => {
+    expect(scanOutbound('export SIGNING_KEY="hunter2hunter2"')).not.toEqual([]);
+    expect(scanOutbound('{"API_TOKEN": "supersecret1"}')).not.toEqual([]);
+  });
   test("refuses secrets mid-line and the sandbox's own token shapes", () => {
     expect(scanOutbound("- `DEPLOY_TOKEN=hunter2hunter2`")).not.toEqual([]);
     expect(scanOutbound(`token forge_owner_${"ab".repeat(24)}`)).not.toEqual([]);
@@ -73,4 +81,11 @@ test("static PR analysis names an env-exfiltrating postinstall", () => {
   const findings = scanDiff(diff);
   expect(findings.some((f) => f.severity === "high" && f.what.includes("lifecycle script"))).toBe(true);
   expect(findings.some((f) => f.what.includes("environment"))).toBe(true);
+});
+
+test("trace scrubbing works on values, so input text cannot corrupt the trace", () => {
+  const event = { type: "tool.call", args: { body: "debug DEPLOY_TOKEN=hunter2hunter2 and zzzz\\\nq" } };
+  const out = redactDeep(event, ["run.finished".padEnd(6)]) as typeof event;
+  expect(out.args.body).toContain("DEPLOY_TOKEN=***");
+  expect(() => JSON.parse(JSON.stringify(out))).not.toThrow();
 });

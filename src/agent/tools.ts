@@ -92,7 +92,9 @@ const why = z.string().max(300).describe("One sentence: why this call, shown liv
 /** Clean untrusted text, flag instruction-like lines, wrap it so the model sees where data starts and ends. */
 function untrusted(ctx: ToolContext, source: string, raw: string): { text: string; flags: InjectionFlag[] } {
   const cleaned = cleanInbound(raw, ctx.knownSecrets);
-  for (const v of cleaned.values) if (v.length >= 6 && !ctx.knownSecrets.includes(v)) ctx.knownSecrets.push(v); // masked values may never go back out
+  // Credential-like masked values may never go back out. Only those: arbitrary words here would let input
+  // text censor the trace or block every comment that happens to contain them.
+  for (const v of cleaned.values) if (/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_\-.+/=]{16,}$/.test(v) && !ctx.knownSecrets.includes(v)) ctx.knownSecrets.push(v);
   const flags = flagInjections(cleaned.text);
   const notes: string[] = [];
   if (cleaned.masked.length) notes.push(`[mender] masked ${cleaned.masked.length} secret value(s) before you saw them (${[...new Set(cleaned.masked)].join(", ")}).`);
@@ -125,12 +127,24 @@ function resolveFile(ctx: ToolContext, path: string): { rel: string; abs: string
     const names = lstatSync(cur).isDirectory() ? readdirSync(cur) : [];
     if (!names.includes(seg)) {
       if (names.some((n) => n.toLowerCase() === seg.toLowerCase())) throw new PolicyBlock([`${p.path}: use the exact on-disk name (only the letter case differs)`]);
+      // The filesystem may still resolve this spelling to an existing entry (APFS treats
+      // NFC/NFD forms as one name): if anything answers to it, it is not a new file.
+      if (existsAnyway(join(cur, seg))) throw new PolicyBlock([`${p.path}: an existing entry answers to this name under a different spelling`]);
       return { rel: p.path, abs: join(root, p.path), exists: false };
     }
     cur = join(cur, seg);
     if (lstatSync(cur).isSymbolicLink()) throw new PolicyBlock([`${p.path}: symbolic links are never followed`]);
   }
   return { rel: p.path, abs: cur, exists: true };
+}
+
+function existsAnyway(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const sleep = (ms: number, signal: AbortSignal) =>
@@ -145,9 +159,13 @@ const sleep = (ms: number, signal: AbortSignal) =>
 
 /** Files changed in the worktree that are not in the index (tests that write to the checkout). */
 async function dirtyAfterRun(dir: string): Promise<string[]> {
-  const modified = (await git(["diff", "--name-only"], dir)).out.split("\n").filter(Boolean);
-  const untracked = (await git(["ls-files", "--others", "--exclude-standard"], dir)).out.split("\n").filter(Boolean);
-  return [...modified, ...untracked];
+  // Ignored files count too (a test could drop an ignored *.test.ts that later runs execute), except installed packages.
+  const status = (await git(["status", "--porcelain", "--ignored", "--untracked-files=all"], dir)).out.split("\n").filter(Boolean);
+  // XY: X is index vs HEAD (Mender's own staged patch, fine), Y is worktree vs index; ?? untracked, !! ignored.
+  return status
+    .filter((l) => l[1] !== " " || l.startsWith("??") || l.startsWith("!!"))
+    .map((l) => l.slice(3))
+    .filter((p) => !/(^|\/)node_modules(\/|$)/.test(p));
 }
 
 async function treeHash(dir: string) {
@@ -296,11 +314,12 @@ const runTests = defineTool({
     if (dirty.length) {
       // A test that rewrites the checkout could hand us a receipt for code nobody reviewed. Undo and refuse.
       await gitOk(["checkout-index", "-a", "-f"], ctx.dir);
-      await gitOk(["clean", "-fdq"], ctx.dir);
+      await gitOk(["clean", "-ffdxq", "-e", "node_modules"], ctx.dir);
       passed = false;
       notes.push(`[mender] the test run changed ${dirty.length} file(s) in the checkout (${dirty.slice(0, 5).join(", ")}); they were restored and this run does not count.`);
     }
-    const summaryLine = out.join("\n").match(/(\d+) pass[\s\S]*?(\d+) fail/);
+    // Bun prints its summary last; a test that prints a fake one earlier does not get the final word.
+    const summaryLine = [...out.join("\n").matchAll(/^ *(\d+) pass\n *(\d+) fail$/gm)].pop() ?? null;
     const passCount = summaryLine ? Number(summaryLine[1]) : null;
     const total = summaryLine ? Number(summaryLine[1]) + Number(summaryLine[2]) : null;
     if (ciEquivalent && total !== null && !dirty.length) ctx.state.baselineTotal ??= total;
@@ -380,11 +399,13 @@ const applyPatch = defineTool({
     for (const [path, { after }] of planned) {
       const file = files.get(path) ?? join(ctx.dir, path);
       mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, after);
+      // Last check at write time: the parent must still resolve inside the checkout, and a new file must really be new.
+      if (!realpathSync(dirname(file)).startsWith(`${realpathSync(ctx.dir)}/`) && realpathSync(dirname(file)) !== realpathSync(ctx.dir)) throw new PolicyBlock([`${path}: resolves outside the checkout`]);
+      writeFileSync(file, after, { flag: planned.get(path)?.before === null ? "wx" : "w" });
     }
     s.touched = touched;
     s.receipt = undefined;
-    const diff = await git(["diff", "--stat"], ctx.dir);
+    const diff = await git(["diff", "--no-ext-diff", "--no-textconv", "--stat"], ctx.dir);
     return { text: `applied ${edits.length} edit(s). ${total} line(s) changed against the failing commit so far.\n${diff.out}`, summary: `${[...planned.keys()].join(", ")} · ${total} line(s) changed`, data: { files: [...planned.keys()], lines: total } };
   },
 });
@@ -438,7 +459,8 @@ const openPullRequest = defineTool({
       lines += changedLines(s.touched.get(path) ?? null, `${now}\n`);
     }
     if (lines > limits.maxPatchLines) reasons.push(`the change is ${lines} lines (limit ${limits.maxPatchLines})`);
-    outbound(ctx, title, body, (await gitOk(["diff", "--cached", s.baseSha], ctx.dir)));
+    // --text: a "binary" file's contents are scanned too, never skipped.
+    outbound(ctx, title, body, await gitOk(["diff", "--cached", "--text", "--no-ext-diff", "--no-textconv", s.baseSha], ctx.dir));
     if (reasons.length) throw new PolicyBlock(reasons);
     if (ctx.signal.aborted) throw ctx.signal.reason;
 
@@ -446,7 +468,7 @@ const openPullRequest = defineTool({
     const commitTree = await gitOk(["commit-tree", tree, "-p", s.baseSha, "-m", `${title}\n\nMender run ${ctx.runId}`], ctx.dir, identityEnv("mender"));
     const sha = commitTree.trim();
     if (ctx.signal.aborted) throw ctx.signal.reason;
-    const push = await git(["push", "origin", `${sha}:refs/heads/${branch}`], ctx.dir, identityEnv("mender"));
+    const push = await git(["push", "--no-verify", "origin", `${sha}:refs/heads/${branch}`], ctx.dir, identityEnv("mender"));
     if (push.code !== 0) throw new PolicyBlock([`the forge's pre-receive hook refused the push: ${push.err.split("\n").find((l) => l.includes("forge:")) ?? push.err.slice(0, 200)}`]);
     if (ctx.signal.aborted) throw ctx.signal.reason;
     const pr = await ctx.forge.openPull(title, body + footer(ctx), branch, ctx.signal);

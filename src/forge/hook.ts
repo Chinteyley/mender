@@ -54,8 +54,7 @@ async function menderRefusal(u: RefUpdate, cwd: string): Promise<string | null> 
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const status = fields[i] ?? "";
     const path = fields[i + 1] ?? "";
-    if (status.startsWith("D") && isTestPath(path)) return `deleting test file ${path} is refused`;
-    if (status.startsWith("M") && isTestPath(path)) return `changing existing test file ${path} is refused`;
+    if (isTestPath(path) && !status.startsWith("A")) return `changing or deleting existing test file ${path} is refused (status ${status})`;
     if (isProtectedPath(path)) return `changing ${path} is refused (CI, test-runner and hook config are owner-only)`;
   }
   return null;

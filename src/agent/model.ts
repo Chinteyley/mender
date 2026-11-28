@@ -107,7 +107,7 @@ export class OpenAICompatible implements Model {
     return {
       content: choice.message.content ?? null,
       // Providers differ; keep only well-formed calls so a malformed one cannot crash the loop.
-      toolCalls: (choice.message.tool_calls ?? []).filter(
+      toolCalls: (Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []).filter(
         (c): c is ToolCall => typeof c?.id === "string" && typeof c.function?.name === "string" && typeof c.function.arguments === "string",
       ),
       usage: { input: data.usage?.prompt_tokens ?? 0, output: data.usage?.completion_tokens ?? 0 },
