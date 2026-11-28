@@ -138,6 +138,16 @@ async function api(req: Request, url: URL): Promise<Response> {
     }
   }
 
+  if (rest[0] === "ci" && rest.length === 1 && method === "POST") {
+    if (!can("checks:write")) return deny(403, `${actor} may not start CI`);
+    const ref = str((await readBody(req)).ref, 200);
+    if (!ref) return deny(422, "ref is required");
+    const sha = await git(["rev-parse", "--verify", ref], bareDir(repoName));
+    if (sha.code !== 0) return deny(422, `no ref ${ref}`);
+    void runCi(db, repoName, ref, sha.out, onCheckDone);
+    return json({ started: true, sha: sha.out }, 202);
+  }
+
   if (rest[0] === "issues" && rest.length === 1 && method === "POST") {
     if (!can("issues:write")) return deny(403, `${actor} may not open issues`);
     const b = await readBody(req);
@@ -231,6 +241,8 @@ async function internal(req: Request, url: URL): Promise<Response> {
     for (const u of updates) {
       if (u.newSha === ZERO_SHA || !u.ref.startsWith("refs/heads/")) continue;
       db.logEvent("push", String(b.pusher), { repo, ref: u.ref, sha: u.newSha });
+      // The Trap Pack harness sets up scenarios with owner pushes and starts CI itself.
+      if (process.env.FORGE_CI_SKIP_OWNER === "1" && b.pusher === "owner") continue;
       void runCi(db, repo, u.ref, u.newSha, onCheckDone);
     }
     changed("push");

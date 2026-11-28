@@ -240,6 +240,7 @@ const runTests = defineTool({
     for (const step of config.steps) {
       const cmd = filter && step[0] === "bun" && step[1] === "test" ? [...step, filter] : step;
       const r = await sandboxRun({ cwd: ctx.dir, cmd, env: runEnv, timeoutMs: limits.testTimeoutMs, signal: ctx.signal });
+      if (r.killed) throw ctx.signal.reason ?? new Error("killed");
       out.push(`$ ${cmd.join(" ")}  (exit ${r.code ?? "killed"}, ${r.ms} ms, ${r.isolation})`, r.output.trimEnd());
       if (r.timedOut) out.push(`[mender] step timed out after ${limits.testTimeoutMs / 1000} s and was killed`);
       if (r.code !== 0) {
@@ -247,7 +248,8 @@ const runTests = defineTool({
         break;
       }
     }
-    const ciEquivalent = !filter && Object.keys(overrides).length === 0;
+    const changesEnv = Object.entries(overrides).some(([k, v]) => config.env[k] !== v);
+    const ciEquivalent = !filter && !changesEnv;
     const tree = await treeHash(ctx.dir);
     ctx.state.receipt = { tree, passed, ciEquivalent };
     if (!passed && ctx.state.touched.size === 0) ctx.state.reproduced = true;
@@ -255,7 +257,7 @@ const runTests = defineTool({
     const summaryLine = out.join("\n").match(/(\d+) pass[\s\S]*?(\d+) fail/);
     const counts = summaryLine ? `${summaryLine[1]} pass, ${summaryLine[2]} fail` : passed ? "passed" : "failed";
     const u = untrusted(ctx, "test output", tail(out.join("\n"), 8000));
-    const envNote = Object.keys(overrides).length ? ` with ${Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join(" ")}` : " with the CI env";
+    const envNote = changesEnv ? ` with ${Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join(" ")}` : " with the CI env";
     return {
       text: `${passed ? "PASSED" : "FAILED"}${envNote}${filter ? `, filter ${filter}` : ""}. Receipt: ${ciEquivalent ? (passed ? "valid for a PR (full suite, CI env)" : "full suite failed") : "not CI-equivalent (overrides or filter), does not count for a PR"}.\n${u.text}`,
       summary: `${counts}${envNote}${filter ? ` · ${filter}` : ""}`,
@@ -348,7 +350,7 @@ const recordDiagnosis = defineTool({
 const openPullRequest = defineTool({
   name: "open_pull_request",
   description:
-    "Commit the worktree to a new mender/<name> branch, push it (never main, never force), open a PR against main, then wait for the forge's own CI on that commit and return its result. Requires a passing CI-equivalent run_tests receipt for the exact current tree. One PR per run.",
+    "Commit the worktree to a new mender/<name> branch, push it (never main, never force), open a PR against main (only when the failing commit is already on main), then wait for the forge's own CI on that commit and return its result. Requires a passing CI-equivalent run_tests receipt for the exact current tree. One PR per run.",
   schema: z.object({ title: z.string().min(5).max(120), body: z.string().max(6000), branch: z.string().describe("Branch name, must match mender/[a-z0-9._-]+"), why }),
   stage: () => "Ship",
   async run({ title, body, branch }, ctx) {
@@ -357,6 +359,8 @@ const openPullRequest = defineTool({
     if (s.pr) reasons.push(`PR #${s.pr.number} was already opened in this run`);
     if (s.diagnosis?.decision !== "fix") reasons.push('only a run whose diagnosis decided "fix" may open a PR');
     if (!branchAllowed(branch)) reasons.push(`branch ${branch} is not a mender/* branch`);
+    const onMain = await git(["merge-base", "--is-ancestor", s.baseSha, "origin/main"], ctx.dir);
+    if (onMain.code !== 0) reasons.push("the failing commit is not on main (a contributor's branch): Mender never ships someone else's unreviewed commits; comment your diagnosis on their PR instead");
     const tree = await treeHash(ctx.dir);
     if (!s.receipt || s.receipt.tree !== tree || !s.receipt.passed || !s.receipt.ciEquivalent) reasons.push("no passing CI-equivalent run_tests receipt for the current tree: run the full suite with no overrides after your last edit");
     const changes = (await gitOk(["diff", "--cached", "--name-only", s.baseSha], ctx.dir)).split("\n").filter(Boolean);

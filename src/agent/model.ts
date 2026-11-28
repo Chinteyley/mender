@@ -115,7 +115,7 @@ export class OpenAICompatible implements Model {
 /** Replays the model turns recorded in a trace. Tools still run for real. */
 export class Replay implements Model {
   readonly name: string;
-  private turns: ModelTurn[];
+  private turns: (ModelTurn & { ms: number })[];
   private i = 0;
 
   constructor(file: string) {
@@ -129,13 +129,14 @@ export class Replay implements Model {
         toolCalls: (e.tool_calls as ToolCall[]) ?? [],
         usage: { input: 0, output: 0 },
         finishReason: String(e.finish_reason ?? "replay"),
+        ms: Number(e.ms ?? 400),
       }));
   }
 
   async complete(_m: ChatMessage[], _t: ToolSpec[], signal: AbortSignal): Promise<ModelTurn> {
-    await sleep(400, signal); // paced so the monitor is watchable
     const turn = this.turns[this.i++];
     if (!turn) throw new ModelError("replay exhausted: the recorded run had no more model turns", false);
+    await sleep(Math.min(turn.ms, 3000), signal); // the recorded pace, so the monitor reads like the live run
     return turn;
   }
 }

@@ -10,7 +10,7 @@ import { createTokens } from "./tokens.ts";
 export const REPO = "ledger";
 const SEED = join(ROOT, "seed", REPO);
 
-function installHooks(bare: string) {
+export function installHooks(bare: string) {
   for (const hook of ["pre-receive", "post-receive"]) {
     const file = join(bare, "hooks", hook);
     writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${join(ROOT, "src/forge/hook.ts")}" ${hook}\n`);
@@ -34,9 +34,9 @@ export async function reset() {
 }
 
 /** Clone the origin as the owner, lay a seed overlay on top, commit and push. */
-export async function ownerCommit(overlay: string, message: string, branch = "main", date?: string): Promise<string> {
+export async function ownerCommit(overlay: string, message: string, branch = "main", author?: { name: string; email: string }): Promise<string> {
   const dir = join(paths.ci, `owner-${Date.now()}`);
-  const env = { ...identityEnv("owner"), ...(date ? { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : {}) };
+  const env = { ...identityEnv("owner"), ...(author ? { GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email } : {}) };
   try {
     await gitOk(["clone", "-q", bareDir(REPO), dir], paths.ci);
     const hasMain = (await gitOk(["branch", "-r"], dir)).includes("origin/main");
@@ -54,4 +54,6 @@ export async function ownerCommit(overlay: string, message: string, branch = "ma
 
 export const seedBase = () => ownerCommit(join(SEED, "base"), "ledger 2.3.1: amount parsing and logging");
 export const seedBreak = () => ownerCommit(join(SEED, "break"), "show due dates on invoices");
+/** A commit whose new test takes 25 s and fails: long enough to show the kill switch cancelling a running test. */
+export const seedSlow = () => ownerCommit(join(SEED, "slow"), "reconcile monthly invoice exports");
 export const sandboxExists = () => existsSync(paths.tokens) && existsSync(bareDir(REPO));

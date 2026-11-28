@@ -1,0 +1,5 @@
+track = "Developer Workflow"
+pitch = "A CI medic you can leave on call: when a build goes red it reproduces the failure in a sandbox, ships the smallest fix the forge's own CI verifies as a PR, or posts the diagnosis when a fix isn't safe."
+challenges = ["Best Kill Switch"]
+repo = "https://github.com/Chinteyley/mender"
+licence = "Apache-2.0"

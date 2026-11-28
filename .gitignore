@@ -5,3 +5,4 @@ sandbox/
 !.env.example
 .DS_Store
 traces/live/
+traces/run-*.jsonl

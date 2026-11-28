@@ -26,7 +26,7 @@ export function jailPath(path: string): { ok: true; path: string } | { ok: false
 // ---------- patches ----------
 
 const LIFECYCLE_SCRIPTS = ["preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "prepack", "postpack"];
-const TEST_DECL = /\b(test|it)(\.each\([^)]*\))?\s*\(/g;
+const TEST_DECL = /\b(test|it)(\.(each\([^)]*\)|skip|only|todo|failing|concurrent))?\s*\(/g;
 const TEST_WEAKENER = /\b(test|it|describe)\.(skip|todo|only|failing)\b|\bxit\s*\(|\bxdescribe\s*\(/g;
 
 const count = (text: string, re: RegExp) => text.match(re)?.length ?? 0;

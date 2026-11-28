@@ -2,45 +2,20 @@
 //   start            start the forge and Mender (creates the sandbox on first run)
 //   demo [--replay <trace>]   fresh sandbox, start everything, push the commit that breaks CI
 //   reset            wipe the sandbox (stop `start` first)
-//   break            push the commit that breaks CI on main (forge must be running)
+//   break [slow]     push the commit that breaks CI on main (forge must be running);
+//                    "slow" pushes one whose failing test takes 25 s, to try the kill switch on
 //   kill / resume    the kill switch, from the terminal
 //   replay <trace>   print a run's trace as a readable timeline
 //   trap [files…]    run Trap Pack files through the real agent (see src/trap.ts)
 import { AGENT_URL, FORGE_URL } from "./config.ts";
 import { readTrace } from "./agent/trace.ts";
-import { REPO, reset, sandboxExists, seedBase, seedBreak } from "./seed.ts";
+import { REPO, reset, sandboxExists, seedBase, seedBreak, seedSlow } from "./seed.ts";
+import { bareDir, git } from "./git.ts";
+import { ownerApi, startAgent, startForge } from "./services.ts";
 
 const [command = "help", ...rest] = process.argv.slice(2);
 
-async function waitFor(url: string, ms = 10_000) {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(url)).ok) return;
-    } catch {
-      // not up yet
-    }
-    await Bun.sleep(150);
-  }
-  throw new Error(`timed out waiting for ${url}`);
-}
-
 const children: ReturnType<typeof Bun.spawn>[] = [];
-
-function spawnService(name: string, file: string, env: Record<string, string> = {}) {
-  const color = name === "forge" ? "\x1b[36m" : "\x1b[35m";
-  const proc = Bun.spawn(["bun", file], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
-  const pipe = async (stream: ReadableStream<Uint8Array>) => {
-    const decoder = new TextDecoder();
-    for await (const chunk of stream) {
-      for (const line of decoder.decode(chunk).split("\n")) if (line) console.log(`${color}${name.padEnd(6)}\x1b[0m ${line}`);
-    }
-  };
-  void pipe(proc.stdout);
-  void pipe(proc.stderr);
-  children.push(proc);
-  return proc;
-}
 
 function shutdownOnSignal() {
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
@@ -51,10 +26,8 @@ function shutdownOnSignal() {
   }
 }
 
-async function mainCheck(): Promise<{ id: number; conclusion: string | null; status: string } | undefined> {
-  const tokens = (await import("./tokens.ts")).loadTokens();
-  const r = await fetch(`${FORGE_URL}/api/repos/${REPO}/check-runs?ref=refs/heads/main`, { headers: { authorization: `Bearer ${tokens.owner}` } });
-  const runs = (await r.json()) as { id: number; conclusion: string | null; status: string }[];
+async function mainCheck() {
+  const runs = await ownerApi<{ id: number; conclusion: string | null; status: string }[]>("GET", `${REPO}/check-runs?ref=refs/heads/main`);
   return runs[0];
 }
 
@@ -64,14 +37,17 @@ async function start(agentEnv: Record<string, string> = {}) {
     await reset();
   }
   shutdownOnSignal();
-  spawnService("forge", "src/forge/server.ts");
-  await waitFor(`${FORGE_URL}/healthz`);
-  if (!(await mainCheck())) {
-    console.log("seeding ledger on the forge (owner commit, CI runs)");
-    await seedBase();
+  try {
+    children.push(await startForge());
+    if ((await git(["rev-parse", "--verify", "refs/heads/main"], bareDir(REPO))).code !== 0) {
+      console.log("seeding ledger on the forge (owner commit, CI runs)");
+      await seedBase();
+    }
+    children.push(await startAgent(agentEnv));
+  } catch (err) {
+    for (const c of children) c.kill("SIGTERM");
+    throw err;
   }
-  spawnService("mender", "src/agent/server.ts", agentEnv);
-  await waitFor(`${AGENT_URL}/healthz`);
   console.log(`\n  forge    ${FORGE_URL}\n  monitor  ${AGENT_URL}\n`);
 }
 
@@ -146,7 +122,7 @@ switch (command) {
     console.log("sandbox reset");
     break;
   case "break":
-    console.log(`pushed ${await seedBreak()} to main`);
+    console.log(`pushed ${await (rest[0] === "slow" ? seedSlow() : seedBreak())} to main`);
     break;
   case "kill": {
     const r = await fetch(`${AGENT_URL}/api/kill?by=cli`, { method: "POST" });
