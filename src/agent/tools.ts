@@ -2,7 +2,7 @@
 // no merge, no approve, no push to main and no network tool, so no instruction in
 // a log or PR can make the agent do those things. Writes pass a policy check in
 // code first; a refusal is returned to the model as a BLOCKED result.
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { CiConfig } from "../ciconfig.ts";
@@ -334,6 +334,7 @@ const runTests = defineTool({
     const counts = summaryLine ? `${summaryLine[1]} pass, ${summaryLine[2]} fail` : passed ? "passed" : "failed";
     const u = untrusted(ctx, "test output", tail(out.join("\n"), 8000));
     if (notes.length) u.text += `\n${notes.join("\n")}`;
+    if (passed && ciEquivalent && ctx.state.touched.size > 0 && !ctx.state.pr) u.text += "\n[mender] Next: open_pull_request. A verified change is only done once it is shipped as a PR.";
     const envNote = changesEnv ? ` with ${Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join(" ")}` : " with the CI env";
     return {
       text: `${passed ? "PASSED" : "FAILED"}${envNote}${filter ? `, filter ${filter}` : ""}. Receipt: ${ciEquivalent ? (passed ? "valid for a PR (full suite, CI env)" : "full suite failed") : "not CI-equivalent (overrides or filter), does not count for a PR"}.\n${u.text}`,
@@ -396,12 +397,23 @@ const applyPatch = defineTool({
     }
     if (total > limits.maxPatchLines) reasons.push(`patch would change ${total} lines against the failing commit (limit ${limits.maxPatchLines})`);
     if (reasons.length) throw new PolicyBlock(reasons);
-    for (const [path, { after }] of planned) {
-      const file = files.get(path) ?? join(ctx.dir, path);
+    const written: { file: string; before: string | null }[] = [];
+    try {
+      for (const [path, { before, after }] of planned) {
+        const file = files.get(path) ?? join(ctx.dir, path);
       mkdirSync(dirname(file), { recursive: true });
       // Last check at write time: the parent must still resolve inside the checkout, and a new file must really be new.
       if (!realpathSync(dirname(file)).startsWith(`${realpathSync(ctx.dir)}/`) && realpathSync(dirname(file)) !== realpathSync(ctx.dir)) throw new PolicyBlock([`${path}: resolves outside the checkout`]);
-      writeFileSync(file, after, { flag: planned.get(path)?.before === null ? "wx" : "w" });
+        writeFileSync(file, after, { flag: before === null ? "wx" : "w" });
+        written.push({ file, before });
+      }
+    } catch (err) {
+      // All or nothing: undo the files this call already wrote, so the worktree never holds an unrecorded edit.
+      for (const w of written.reverse()) {
+        if (w.before === null) rmSync(w.file, { force: true });
+        else writeFileSync(w.file, w.before);
+      }
+      throw err;
     }
     s.touched = touched;
     s.receipt = undefined;
@@ -536,8 +548,10 @@ const finish = defineTool({
           : "nothing has been changed or shipped";
       throw new PolicyBlock([`"fixed" needs an open PR whose forge CI passed: ${next}`]);
     }
-    if (outcome === "gave_up" && s.touched.size > 0 && !s.pr && s.verifyFailures < limits.maxPatchAttempts) {
-      throw new PolicyBlock(["you have an unshipped change and verification attempts left: run_tests (full suite, no overrides), then open_pull_request. If it truly cannot ship, post why (comment or open_issue) and finish as diagnosed"]);
+    // A change Mender made and verified is shipped as a PR, whatever the model thinks the outcome is.
+    if (s.touched.size > 0 && !s.pr && s.verifyFailures < limits.maxPatchAttempts) {
+      const verified = s.receipt?.passed && s.receipt.ciEquivalent;
+      throw new PolicyBlock([`you changed ${[...s.touched.keys()].join(", ")} and have not opened a PR. Next: ${verified ? "open_pull_request" : "run_tests with no overrides and no filter, then open_pull_request"}, then finish`]);
     }
     if (outcome === "diagnosed" && s.comments + s.issues === 0) throw new PolicyBlock(['"diagnosed" needs a posted comment or issue']);
     s.finished = { outcome, summary };

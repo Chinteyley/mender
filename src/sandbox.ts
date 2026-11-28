@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ROOT, SANDBOX } from "./config.ts";
+import { ROOT, SANDBOX, TRACES } from "./config.ts";
 
 export interface SandboxRun {
   cwd: string;
@@ -52,7 +52,7 @@ function seatbelt(cwd: string, home: string): string {
     "(version 1)",
     "(allow default)",
     "(deny network*)",
-    `(deny file-read* file-write* (subpath ${q(homedir())}) (subpath ${q(ROOT)}) (subpath ${q(SANDBOX)}))`,
+    `(deny file-read* file-write* (subpath ${q(homedir())}) (subpath ${q(ROOT)}) (subpath ${q(SANDBOX)}) (subpath ${q(TRACES)}))`,
     "(deny file-write*)",
     `(allow file-read* (subpath ${q(bunBin)}))`,
     `(allow file-read* file-write* (subpath ${q(cwd)}) (subpath ${q(home)}))`,

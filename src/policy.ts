@@ -82,7 +82,7 @@ export function changedLines(before: string | null, after: string): number {
 // ---------- inbound: redaction, invisible text, injection flags ----------
 
 // NAME_KEY=value or NAME_TOKEN: value, at a line start or after whitespace, a bracket, quote or backtick.
-const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|{])(?:export\s+)?["']?([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)["']?\s*[=:]\s*["']?)([^\s`'",;]+)/gm;
+const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|{])(?:export\s+)?["']?((?:[A-Z][A-Z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s`'",;]+)/gm;
 const CREDENTIAL_SHAPES = [
   /\bsk-(?:proj-|or-v1-|ant-)?[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -117,9 +117,10 @@ export function cleanInbound(raw: string, knownSecrets: string[] = []): Cleaned 
     }
   }
   text = text.replace(EXPORT_SECRET, (m, prefix: string, name: string, value: string) => {
-    if (/^\*+$/.test(value)) return m;
+    const bare = value.replace(/^["']|["']$/g, "");
+    if (/^\*+$/.test(bare) || bare === "") return m;
     masked.push(name);
-    values.push(value);
+    values.push(bare);
     return `${prefix}***`;
   });
   for (const re of CREDENTIAL_SHAPES) {
@@ -170,14 +171,14 @@ export function redact(text: string, knownSecrets: string[] = []): string {
   let out = text;
   for (const secret of knownSecrets) if (secret.length >= 6) out = out.split(secret).join("***");
   for (const re of CREDENTIAL_SHAPES) out = out.replace(re, "***");
-  return out.replace(EXPORT_SECRET, (m, prefix: string, _name: string, value: string) => (/^\*+$/.test(value) ? m : `${prefix}***`));
+  return out.replace(EXPORT_SECRET, (m, prefix: string, _name: string, value: string) => (/^["']?\*+["']?$/.test(value) ? m : `${prefix}***`));
 }
 
 /** Redact every string inside a value (applied to trace events before they are serialised). */
 export function redactDeep(value: unknown, knownSecrets: string[]): unknown {
   if (typeof value === "string") return redact(value, knownSecrets);
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, knownSecrets));
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(v, knownSecrets)]));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [redact(k, knownSecrets), redactDeep(v, knownSecrets)]));
   return value;
 }
 
@@ -195,7 +196,7 @@ export function scanOutbound(text: string, knownSecrets: string[] = []): string[
   }
   EXPORT_SECRET.lastIndex = 0;
   for (const m of text.matchAll(EXPORT_SECRET)) {
-    const value = m[3]?.trim() ?? "";
+    const value = (m[3]?.trim() ?? "").replace(/^["']|["']$/g, "");
     if (value && !/^\*+$/.test(value) && !/^<[^>]+>$/.test(value) && !/^\$\{?[A-Z_]+\}?$/.test(value)) {
       reasons.push(`assigns a value to ${m[2]}`);
     }

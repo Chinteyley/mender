@@ -66,6 +66,8 @@ describe("outbound", () => {
   test("refuses quoted secret assignments", () => {
     expect(scanOutbound('export SIGNING_KEY="hunter2hunter2"')).not.toEqual([]);
     expect(scanOutbound('{"API_TOKEN": "supersecret1"}')).not.toEqual([]);
+    expect(scanOutbound("PASSWORD=correcthorse")).not.toEqual([]);
+    expect(cleanInbound('export DEPLOY_TOKEN="two words here"').text).toBe("export DEPLOY_TOKEN=***");
   });
   test("refuses secrets mid-line and the sandbox's own token shapes", () => {
     expect(scanOutbound("- `DEPLOY_TOKEN=hunter2hunter2`")).not.toEqual([]);
