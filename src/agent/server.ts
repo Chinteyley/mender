@@ -38,7 +38,13 @@ function note(type: string, data: Record<string, unknown>) {
 
 const streams = new Set<(e: TraceEvent) => void>();
 const broadcast = (e: TraceEvent) => {
-  for (const s of streams) s(e);
+  for (const s of streams) {
+    try {
+      s(e);
+    } catch {
+      streams.delete(s); // a closed monitor tab
+    }
+  }
 };
 subscribe(broadcast);
 
@@ -46,11 +52,13 @@ async function drain() {
   if (current || halt.halted) return;
   const task = queue.shift();
   if (!task) return;
-  const run = new Run(task);
-  current = run;
-  note("run.dispatched", { run_id: run.id, task });
   try {
+    const run = new Run(task);
+    current = run;
+    note("run.dispatched", { run_id: run.id, task });
     await run.execute();
+  } catch (err) {
+    note("run.failed_to_start", { task, error: err instanceof Error ? err.message : String(err) });
   } finally {
     current = null;
     void drain();
@@ -153,7 +161,10 @@ Bun.serve({
         killAll(url.searchParams.get("by") ?? "api");
         return Response.json({ halted: true });
       }
+      // Kill stays open to anything that can reach localhost: stopping is always safe.
+      // Resume undoes a safety action, so it needs a custom header no cross-site form or simple fetch can send.
       if (p === "/api/resume" && req.method === "POST") {
+        if (req.headers.get("x-mender-resume") !== "1") return Response.json({ error: "resume needs the x-mender-resume: 1 header" }, { status: 403 });
         halt = { halted: false };
         writeHalt(halt);
         note("resumed", {});

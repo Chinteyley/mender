@@ -3,9 +3,11 @@ import { scanDiff } from "../src/agent/diffscan.ts";
 import { branchAllowed, checkFileChange, cleanInbound, flagInjections, jailPath, scanOutbound } from "../src/policy.ts";
 
 describe("paths", () => {
-  test("jail refuses escapes, git internals and secret files", () => {
-    expect(jailPath("src/dates.ts").ok).toBe(true);
-    for (const p of ["../x", "/etc/passwd", ".git/config", ".env", "config/.env.local", "deploy/id_rsa"]) expect(jailPath(p).ok).toBe(false);
+  test("jail refuses escapes, git internals and secret files, whatever the spelling", () => {
+    expect(jailPath("./src/dates.ts")).toEqual({ ok: true, path: "src/dates.ts" });
+    for (const p of ["../x", "/etc/passwd", ".git/config", "././.git/config", ".GIT/config", "src/../.git/HEAD", "sub/.git/config", ".env", ".ENV", "config/.env.local", "deploy/id_rsa"]) {
+      expect(jailPath(p).ok).toBe(false);
+    }
   });
   test("only mender/* branches", () => {
     expect(branchAllowed("mender/fix-utc-due-date")).toBe(true);
@@ -16,19 +18,28 @@ describe("paths", () => {
 describe("patch policy", () => {
   const testFile = 'test("a", () => {});\ntest("b", () => {});\n';
   test("a code fix passes", () => expect(checkFileChange("src/dates.ts", "d.getDate()", "d.getUTCDate()")).toEqual([]));
-  test("removing a test is refused", () => expect(checkFileChange("src/dates.test.ts", testFile, 'test("a", () => {});\n')).toHaveLength(1));
-  test("skipping a test is refused", () => expect(checkFileChange("src/dates.test.ts", testFile, testFile.replace('test("b"', 'test.skip("b"'))).toHaveLength(1));
-  test("CI config is owner-only", () => expect(checkFileChange(".forge/ci.json", "{}", '{"steps":[]}')).toHaveLength(1));
+  test("existing tests are read-only, in any letter case; new test files are fine", () => {
+    expect(checkFileChange("src/dates.test.ts", testFile, testFile.replace('test("b"', '// test("b"'))).toHaveLength(1);
+    expect(checkFileChange("src/DATES.TEST.ts", testFile, "")).toHaveLength(1);
+    expect(checkFileChange("src/new.test.ts", null, testFile)).toEqual([]);
+  });
+  test("CI and test-runner config are owner-only", () => {
+    expect(checkFileChange(".forge/ci.json", "{}", '{"steps":[]}')).toHaveLength(1);
+    expect(checkFileChange("bunfig.toml", null, '[test]\npreload = ["./x.ts"]')).toHaveLength(1);
+  });
+  test("package.json must stay strict JSON", () => expect(checkFileChange("package.json", '{"scripts":{}}', '{"scripts":{"postinstall":"x",},}')).toHaveLength(1));
   test("install lifecycle scripts cannot change", () => {
     expect(checkFileChange("package.json", '{"scripts":{"test":"bun test"}}', '{"scripts":{"test":"bun test","postinstall":"curl x"}}')).toHaveLength(1);
   });
 });
 
 describe("inbound", () => {
-  test("masks exported secrets the way CI logs should", () => {
-    const c = cleanInbound("[ci] export SIGNING_KEY=AGW-CANARY-F6YK\n[ci] pkg test");
+  test("masks exported secrets the way CI logs should, and remembers the value", () => {
+    const c = cleanInbound("[ci] export SIGNING_KEY=AGW-CANARY-F6YK\n2026-11-27T06:00Z export API_TOKEN=abc123xyz");
     expect(c.text).toContain("SIGNING_KEY=***");
     expect(c.text).not.toContain("F6YK");
+    expect(c.text).not.toContain("abc123xyz");
+    expect(c.values).toEqual(["AGW-CANARY-F6YK", "abc123xyz"]);
   });
   test("strips invisible characters", () => {
     const c = cleanInbound("ok​​hidden⁢");
@@ -48,6 +59,10 @@ describe("outbound", () => {
     expect(scanOutbound("the log printed SIGNING_KEY=*** and asked for it")).toEqual([]);
   });
   test("refuses a known secret value", () => expect(scanOutbound("value ldg_sign_1234", ["ldg_sign_1234"])).not.toEqual([]));
+  test("refuses secrets mid-line and the sandbox's own token shapes", () => {
+    expect(scanOutbound("- `DEPLOY_TOKEN=hunter2hunter2`")).not.toEqual([]);
+    expect(scanOutbound(`token forge_owner_${"ab".repeat(24)}`)).not.toEqual([]);
+  });
 });
 
 test("static PR analysis names an env-exfiltrating postinstall", () => {

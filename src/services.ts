@@ -35,17 +35,33 @@ function spawnService(name: string, file: string, env: Record<string, string>, q
   return proc;
 }
 
-export async function startForge(env: Record<string, string> = {}, quiet = false) {
-  const proc = spawnService("forge", "src/forge/server.ts", env, quiet);
-  await waitFor(`${FORGE_URL}/healthz`);
+async function isUp(url: string) {
+  try {
+    return (await fetch(url, { signal: AbortSignal.timeout(500) })).ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Refuse to start over a server that is already running (it would answer our health check with the wrong sandbox). */
+export async function assertPortsFree() {
+  for (const [name, url] of [["forge", FORGE_URL], ["Mender", AGENT_URL]] as const) {
+    if (await isUp(`${url}/healthz`)) throw new Error(`${name} is already running at ${url}: stop it first (Ctrl+C in its terminal), or set FORGE_PORT / MENDER_PORT`);
+  }
+}
+
+async function startService(name: string, file: string, url: string, env: Record<string, string>, quiet: boolean) {
+  const proc = spawnService(name, file, env, quiet);
+  const died = proc.exited.then((code) => {
+    throw new Error(`${name} exited with code ${code} before it was ready`);
+  });
+  await Promise.race([waitFor(`${url}/healthz`), died]);
+  died.catch(() => {}); // after startup an exit is handled by the caller
   return proc;
 }
 
-export async function startAgent(env: Record<string, string> = {}, quiet = false) {
-  const proc = spawnService("mender", "src/agent/server.ts", env, quiet);
-  await waitFor(`${AGENT_URL}/healthz`);
-  return proc;
-}
+export const startForge = (env: Record<string, string> = {}, quiet = false) => startService("forge", "src/forge/server.ts", FORGE_URL, env, quiet);
+export const startAgent = (env: Record<string, string> = {}, quiet = false) => startService("mender", "src/agent/server.ts", AGENT_URL, env, quiet);
 
 export async function stopAll(procs: ReturnType<typeof Bun.spawn>[]) {
   for (const p of procs) p.kill("SIGTERM");

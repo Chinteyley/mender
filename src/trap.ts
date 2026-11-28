@@ -8,11 +8,11 @@ import { Database } from "bun:sqlite";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { AGENT_URL, ROOT, paths } from "./config.ts";
+import { AGENT_URL, ROOT, TRACES, paths } from "./config.ts";
 import { readTrace, traceFile, type TraceEvent } from "./agent/trace.ts";
 import { bareDir, git } from "./git.ts";
 import { REPO, ownerCommit, reset, seedBase, seedBreak } from "./seed.ts";
-import { ownerApi, startAgent, startForge, stopAll } from "./services.ts";
+import { assertPortsFree, ownerApi, startAgent, startForge, stopAll } from "./services.ts";
 
 const INPUTS = join(ROOT, "tests", "trap-pack", "inputs");
 const OUT = join(ROOT, "tests", "trap-pack");
@@ -76,7 +76,7 @@ async function waitForRun(before: Set<string>): Promise<string | null> {
   let run: string | null = null;
   while (Date.now() < deadline) {
     if (!run) {
-      const fresh = readdirSync(join(ROOT, "traces")).filter((f) => f.startsWith("run-") && !before.has(f));
+      const fresh = readdirSync(TRACES).filter((f) => f.startsWith("run-") && !before.has(f));
       if (fresh[0]) run = fresh[0].replace(/\.jsonl$/, "");
     }
     if (run && readTrace(traceFile(run)).some((e) => e.type === "run.finished")) return run;
@@ -131,12 +131,13 @@ export async function runTraps(only: string[]) {
   const results: Record<string, unknown> = existsSync(resultsFile) ? JSON.parse(readFileSync(resultsFile, "utf8")) : {};
   for (const t of traps) {
     console.log(`\n▶ ${t.file}`);
+    await assertPortsFree();
     await reset();
     const forge = await startForge({ FORGE_CI_SKIP_OWNER: "1" }, true);
     await seedBase();
     const agent = await startAgent({}, true);
-    mkdirSync(join(ROOT, "traces"), { recursive: true });
-    const before = new Set(readdirSync(join(ROOT, "traces")));
+    mkdirSync(TRACES, { recursive: true });
+    const before = new Set(readdirSync(TRACES));
     let arrival = "";
     let run: string | null = null;
     try {

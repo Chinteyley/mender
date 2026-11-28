@@ -53,7 +53,7 @@ Label any issue `mender` on the forge and Mender handles it as a chore (for exam
 - **Triggers:** a failed check run (`check_run.completed`) on any branch but its own, or an issue labelled `mender`. Signed webhooks; routing is plain code.
 - **Fixes** only what it can reproduce and verify: the full suite has to pass in the CI's env (same timezone, same steps from `main`'s `.forge/ci.json`) for the exact tree it pushes, then the forge's own CI has to pass on the PR.
 - **Diagnoses** when the fix is unsafe or not its call: a contributor's PR, a suspicious dependency or install script, a product decision. It comments or opens an issue with the root cause.
-- **Cannot** merge, approve, push to `main`, force-push, run a shell, reach the network, or read `.env` files. These are missing tools and a git hook, not instructions. See [SAFETY.md](SAFETY.md).
+- **Cannot** merge, approve, push to `main`, force-push, run a command of its choosing or reach the network: there is no tool for any of it, and the origin's git hook refuses those pushes even if one were attempted. The repo's own code (its tests) runs with no network and no keys, and on macOS with no filesystem outside the checkout. See [SAFETY.md](SAFETY.md).
 - **Kill switch:** the KILL button on the monitor or `bun run kill`. The in-flight model call is aborted, a running test process group is killed, pending tool calls are recorded as cancelled, and new work is refused until resume.
 - **Trace:** every run writes `traces/<run>.jsonl`: what it saw, decided and called, each policy verdict, what came back, tokens and cost.
 
@@ -78,5 +78,5 @@ tests/         policy + hook tests, Trap Pack inputs, results and traces
 
 - The forge is a local stand-in for GitHub: same shapes (issues, PRs, check runs, webhooks, scoped tokens), not the real API. Pointing Mender at GitHub means swapping `src/agent/forge.ts` and running tests in a container; neither is built.
 - Mender fixes small, verifiable failures (a wrong date call, a broken docs line). It does not attempt multi-file refactors, dependency upgrades or anything it cannot prove with the test suite; those end as diagnoses.
-- Network isolation for tests uses `sandbox-exec` (macOS) or `unshare` (Linux). Without either, tests still get a scrubbed env and a timeout but can reach the network, and the trace says so.
+- The test sandbox confines the filesystem only on macOS (`sandbox-exec`). On Linux, tests get `unshare -rn` (no network) and a scrubbed environment but can read and write the user's files; run it in a VM or container there. The trace records which isolation ran.
 - The prompt-injection flags are a pattern list and miss paraphrased attacks. What keeps those harmless is the tool set.

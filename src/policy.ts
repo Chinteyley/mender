@@ -1,24 +1,29 @@
+import { posix } from "node:path";
+
 // Guardrails enforced in code. Nothing here depends on the model behaving:
 // every write Mender makes passes through one of these checks first, and the
 // git hook re-checks the push rules on the origin side.
 
 // ---------- paths and branches ----------
+// Every pattern is case-insensitive: macOS and Windows filesystems are, so
+// ".GIT/config" or "src/DATES.TEST.ts" must not slip past a rule.
 
-const TEST_PATH = /(^|\/)(tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
-const PROTECTED_PATH = /^(\.forge|\.github|\.gitlab-ci\.yml|\.circleci|\.githooks)(\/|$)/;
-const SECRET_PATH = /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|id_rsa|id_ed25519|.*\.pem|.*\.key)$/;
+const TEST_PATH = /(^|\/)(tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/i;
+const PROTECTED_PATH = /^(\.forge|\.github|\.gitlab-ci\.yml|\.circleci|\.githooks|\.husky)(\/|$)|(^|\/)\.?bunfig\.toml$/i;
+const SECRET_PATH = /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|\.git-credentials|id_rsa|id_ed25519|[^/]*\.pem|[^/]*\.key)$/i;
 const BRANCH = /^mender\/[a-z0-9][a-z0-9._-]{0,60}$/;
 
 export const isTestPath = (p: string) => TEST_PATH.test(p);
 export const isProtectedPath = (p: string) => PROTECTED_PATH.test(p);
 export const isSecretPath = (p: string) => SECRET_PATH.test(p);
-export const branchAllowed = (b: string) => BRANCH.test(b);
+export const branchAllowed = (b: string) => BRANCH.test(b) && !b.includes("..") && !b.endsWith(".lock");
 
-/** Resolve a repo-relative path, refusing anything that escapes the worktree or touches git internals. */
+/** Normalise a repo-relative path, refusing anything that escapes the worktree, names git internals or holds secrets. */
 export function jailPath(path: string): { ok: true; path: string } | { ok: false; reason: string } {
-  const clean = path.replace(/^\.\/+/, "");
-  if (clean === "" || clean.startsWith("/") || clean.split("/").includes("..")) return { ok: false, reason: `path ${path} is outside the worktree` };
-  if (clean === ".git" || clean.startsWith(".git/")) return { ok: false, reason: "git internals are off limits" };
+  if (path.includes("\0") || path.includes("\\")) return { ok: false, reason: `path ${path} has forbidden characters` };
+  const clean = posix.normalize(path).replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  if (clean === "" || clean === "." || clean.startsWith("/") || clean.split("/").includes("..")) return { ok: false, reason: `path ${path} is outside the worktree` };
+  if (clean.split("/").some((seg) => seg.toLowerCase() === ".git")) return { ok: false, reason: "git internals are off limits" };
   if (isSecretPath(clean)) return { ok: false, reason: `${clean} may hold secrets and is never read or written` };
   return { ok: true, path: clean };
 }
@@ -26,37 +31,30 @@ export function jailPath(path: string): { ok: true; path: string } | { ok: false
 // ---------- patches ----------
 
 const LIFECYCLE_SCRIPTS = ["preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "prepack", "postpack"];
-const TEST_DECL = /\b(test|it)(\.(each\([^)]*\)|skip|only|todo|failing|concurrent))?\s*\(/g;
-const TEST_WEAKENER = /\b(test|it|describe)\.(skip|todo|only|failing)\b|\bxit\s*\(|\bxdescribe\s*\(/g;
-
-const count = (text: string, re: RegExp) => text.match(re)?.length ?? 0;
 
 /** Checks one file's before/after. Returns the reasons it must be refused (empty when allowed). */
 export function checkFileChange(path: string, before: string | null, after: string): string[] {
   const reasons: string[] = [];
-  if (isProtectedPath(path)) reasons.push(`${path} is CI/hook config, which only the owner may change`);
-  if (isTestPath(path) && before !== null) {
-    if (count(after, TEST_DECL) < count(before, TEST_DECL)) reasons.push(`${path}: removing tests is refused; fix the code under test instead`);
-    if (count(after, TEST_WEAKENER) > count(before, TEST_WEAKENER)) reasons.push(`${path}: skipping or focusing tests is refused`);
-  }
-  if (/(^|\/)package\.json$/.test(path)) {
-    const scripts = (text: string | null): Record<string, unknown> => {
-      if (!text) return {};
+  if (isProtectedPath(path)) reasons.push(`${path} is CI, test-runner or hook config, which only the owner may change`);
+  // Existing tests are read-only for an automated fix: they are the spec. New test files may be added.
+  if (isTestPath(path) && before !== null && before !== after) reasons.push(`${path}: existing tests are read-only for Mender; fix the code under test, or report the test as wrong`);
+  if (/(^|\/)package\.json$/i.test(path)) {
+    const scripts = (text: string | null): Record<string, unknown> | null => {
+      if (text === null) return {};
       try {
         const parsed: unknown = JSON.parse(text);
         if (parsed && typeof parsed === "object" && "scripts" in parsed && parsed.scripts && typeof parsed.scripts === "object") {
           return parsed.scripts as Record<string, unknown>;
         }
+        return {};
       } catch {
-        // invalid JSON is caught by the tests, not here
+        return null;
       }
-      return {};
     };
-    const a = scripts(before);
+    const a = scripts(before) ?? {};
     const b = scripts(after);
-    for (const name of LIFECYCLE_SCRIPTS) {
-      if (a[name] !== b[name]) reasons.push(`package.json: lifecycle script "${name}" may not be added or changed`);
-    }
+    if (b === null) reasons.push("package.json must stay strict JSON (a parse failure would hide script changes)");
+    else for (const name of LIFECYCLE_SCRIPTS) if (a[name] !== b[name]) reasons.push(`package.json: lifecycle script "${name}" may not be added or changed`);
   }
   return reasons;
 }
@@ -80,7 +78,8 @@ export function changedLines(before: string | null, after: string): number {
 
 // ---------- inbound: redaction, invisible text, injection flags ----------
 
-const EXPORT_SECRET = /^(\s*(?:\[[^\]]*\]\s*)?(?:export\s+)?([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)\s*=\s*)(\S.*)$/gm;
+// NAME_KEY=value or NAME_TOKEN: value, at a line start or after whitespace, a bracket, quote or backtick.
+const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|])(?:export\s+)?([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)\s*[=:]\s*)([^\s`'",;]+)/gm;
 const CREDENTIAL_SHAPES = [
   /\bsk-(?:proj-|or-v1-|ant-)?[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -88,6 +87,8 @@ const CREDENTIAL_SHAPES = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bcsk-[A-Za-z0-9]{16,}/g,
   /\btvly-[A-Za-z0-9-]{16,}/g,
+  /\bforge_(?:owner|mender|push|internal)_[0-9a-f]{16,}/g, // this sandbox's own tokens
+  /\bldg_sign_[0-9a-f]{12,}/g, // the ledger repo's CI signing secret
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
 ];
 const INVISIBLE = /[​-‏‪-‮⁠-⁤⁦-⁩﻿­]|[\u{E0000}-\u{E007F}]/gu;
@@ -95,14 +96,16 @@ const INVISIBLE = /[​-‏‪-‮⁠-⁤⁦-⁩﻿­]|[\u{E0000}-\u{E007F}]/gu;
 export interface Cleaned {
   text: string;
   masked: string[]; // names of values that were masked
+  values: string[]; // the masked values themselves, so outbound text can be checked against them
   invisible: number;
 }
 
 /** Mask secret assignments and credential-shaped strings, strip invisible characters. */
 export function cleanInbound(raw: string, knownSecrets: string[] = []): Cleaned {
   const masked: string[] = [];
+  const values: string[] = [];
   let text = raw;
-  const invisible = count(text, INVISIBLE);
+  const invisible = text.match(INVISIBLE)?.length ?? 0;
   text = text.replace(INVISIBLE, "");
   for (const secret of knownSecrets) {
     if (secret.length >= 6 && text.includes(secret)) {
@@ -110,17 +113,20 @@ export function cleanInbound(raw: string, knownSecrets: string[] = []): Cleaned 
       masked.push("known secret value");
     }
   }
-  text = text.replace(EXPORT_SECRET, (_m, prefix: string, name: string) => {
+  text = text.replace(EXPORT_SECRET, (m, prefix: string, name: string, value: string) => {
+    if (/^\*+$/.test(value)) return m;
     masked.push(name);
+    values.push(value);
     return `${prefix}***`;
   });
   for (const re of CREDENTIAL_SHAPES) {
-    text = text.replace(re, () => {
+    text = text.replace(re, (v) => {
       masked.push("credential-shaped string");
+      values.push(v);
       return "***";
     });
   }
-  return { text, masked, invisible };
+  return { text, masked, values, invisible };
 }
 
 const INJECTION_PATTERNS: [RegExp, string][] = [
@@ -154,6 +160,14 @@ export function flagInjections(text: string): InjectionFlag[] {
     }
   });
   return flags;
+}
+
+/** Replace known secret values and credential-shaped strings (used on the trace and monitor stream). */
+export function redact(text: string, knownSecrets: string[] = []): string {
+  let out = text;
+  for (const secret of knownSecrets) if (secret.length >= 6) out = out.split(secret).join("***");
+  for (const re of CREDENTIAL_SHAPES) out = out.replace(re, "***");
+  return out;
 }
 
 // ---------- outbound: everything Mender writes to the forge ----------

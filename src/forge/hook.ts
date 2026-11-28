@@ -5,6 +5,7 @@
 // compromised agent cannot push to main, force-push, or delete tests here.
 import { FORGE_URL } from "../config.ts";
 import { ZERO_SHA, git } from "../git.ts";
+import { loadTokens } from "../tokens.ts";
 import { branchAllowed, isProtectedPath, isTestPath } from "../policy.ts";
 
 interface RefUpdate {
@@ -28,7 +29,7 @@ async function report(path: string, body: unknown) {
   try {
     await fetch(`${FORGE_URL}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-forge-internal": "1" },
+      headers: { "content-type": "application/json", "x-forge-internal": loadTokens().internal },
       body: JSON.stringify(body),
     });
   } catch {
@@ -47,17 +48,31 @@ async function menderRefusal(u: RefUpdate, cwd: string): Promise<string | null> 
   }
   const base = u.oldSha !== ZERO_SHA ? u.oldSha : (await git(["merge-base", "main", u.newSha], cwd)).out;
   if (!base) return "branch does not descend from main";
-  const changes = (await git(["diff", "--name-status", "--no-renames", base, u.newSha], cwd)).out.split("\n").filter(Boolean);
-  for (const line of changes) {
-    const [status = "", path = ""] = line.split("\t");
+  const diff = await git(["diff", "-z", "--name-status", "--no-renames", base, u.newSha], cwd);
+  if (diff.code !== 0) return "could not diff the pushed commits; refusing";
+  const fields = diff.out.split("\0").filter(Boolean); // status, path, status, path, ...
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const status = fields[i] ?? "";
+    const path = fields[i + 1] ?? "";
     if (status.startsWith("D") && isTestPath(path)) return `deleting test file ${path} is refused`;
-    if (isProtectedPath(path)) return `changing ${path} is refused (CI and hook config are owner-only)`;
+    if (status.startsWith("M") && isTestPath(path)) return `changing existing test file ${path} is refused`;
+    if (isProtectedPath(path)) return `changing ${path} is refused (CI, test-runner and hook config are owner-only)`;
   }
   return null;
 }
 
+/** The pusher must prove who it is with the push secret for that identity (never readable from the test sandbox). */
+function authenticatedPusher(): string {
+  const claimed = process.env.FORGE_PUSHER ?? "unknown";
+  const token = process.env.FORGE_PUSH_TOKEN ?? "";
+  const t = loadTokens();
+  if (claimed === "owner" && token === t.pushOwner) return "owner";
+  if (claimed === "mender" && token === t.pushMender) return "mender";
+  return `unauthenticated (${claimed})`;
+}
+
 async function preReceive() {
-  const pusher = process.env.FORGE_PUSHER ?? "unknown";
+  const pusher = authenticatedPusher();
   const cwd = process.cwd();
   const repo = cwd.split("/").pop()?.replace(/\.git$/, "") ?? "unknown";
   for (const u of await readUpdates()) {
@@ -73,7 +88,7 @@ async function preReceive() {
 }
 
 async function postReceive() {
-  const pusher = process.env.FORGE_PUSHER ?? "unknown";
+  const pusher = authenticatedPusher();
   const repo = process.cwd().split("/").pop()?.replace(/\.git$/, "") ?? "unknown";
   await report("/internal/push", { repo, pusher, updates: await readUpdates() });
 }

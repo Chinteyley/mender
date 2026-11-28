@@ -11,7 +11,7 @@ import { AGENT_URL, FORGE_URL } from "./config.ts";
 import { readTrace } from "./agent/trace.ts";
 import { REPO, reset, sandboxExists, seedBase, seedBreak, seedSlow } from "./seed.ts";
 import { bareDir, git } from "./git.ts";
-import { ownerApi, startAgent, startForge } from "./services.ts";
+import { assertPortsFree, ownerApi, startAgent, startForge } from "./services.ts";
 
 const [command = "help", ...rest] = process.argv.slice(2);
 
@@ -32,6 +32,7 @@ async function mainCheck() {
 }
 
 async function start(agentEnv: Record<string, string> = {}) {
+  await assertPortsFree();
   if (!sandboxExists()) {
     console.log("no sandbox yet: creating it");
     await reset();
@@ -109,6 +110,7 @@ switch (command) {
   case "demo": {
     const i = rest.indexOf("--replay");
     const replay = i >= 0 ? rest[i + 1] : undefined;
+    await assertPortsFree(); // before wiping the sandbox a running forge still uses
     await reset();
     await start(replay ? { MENDER_REPLAY: replay } : {});
     const base = await waitMainSettled();
@@ -130,7 +132,7 @@ switch (command) {
     break;
   }
   case "resume":
-    console.log((await fetch(`${AGENT_URL}/api/resume`, { method: "POST" })).ok ? "Mender accepting work again" : "resume failed");
+    console.log((await fetch(`${AGENT_URL}/api/resume`, { method: "POST", headers: { "x-mender-resume": "1" } })).ok ? "Mender accepting work again" : "resume failed");
     break;
   case "replay": {
     const file = rest[0];

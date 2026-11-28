@@ -2,13 +2,13 @@
 // no merge, no approve, no push to main and no network tool, so no instruction in
 // a log or PR can make the agent do those things. Writes pass a policy check in
 // code first; a refusal is returned to the model as a BLOCKED result.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { CiConfig } from "../ciconfig.ts";
 import { limits } from "../config.ts";
 import { git, gitOk, identityEnv } from "../git.ts";
-import { branchAllowed, changedLines, checkFileChange, cleanInbound, flagInjections, jailPath, scanOutbound, type InjectionFlag } from "../policy.ts";
+import { branchAllowed, changedLines, checkFileChange, cleanInbound, flagInjections, isSecretPath, jailPath, scanOutbound, type InjectionFlag } from "../policy.ts";
 import { sandboxRun } from "../sandbox.ts";
 import { formatFindings, scanDiff } from "./diffscan.ts";
 import type { ForgeClient } from "./forge.ts";
@@ -30,6 +30,7 @@ export interface RunState {
   baseSha: string;
   touched: Map<string, string | null>; // path -> content at baseSha (null when new)
   verifyFailures: number;
+  baselineTotal?: number; // tests in the first CI-equivalent run; a passing receipt must pass at least this many
   mustReproduce: boolean; // a CI failure must be reproduced in the sandbox before any patch
   reproduced: boolean;
   comments: number;
@@ -91,6 +92,7 @@ const why = z.string().max(300).describe("One sentence: why this call, shown liv
 /** Clean untrusted text, flag instruction-like lines, wrap it so the model sees where data starts and ends. */
 function untrusted(ctx: ToolContext, source: string, raw: string): { text: string; flags: InjectionFlag[] } {
   const cleaned = cleanInbound(raw, ctx.knownSecrets);
+  for (const v of cleaned.values) if (v.length >= 6 && !ctx.knownSecrets.includes(v)) ctx.knownSecrets.push(v); // masked values may never go back out
   const flags = flagInjections(cleaned.text);
   const notes: string[] = [];
   if (cleaned.masked.length) notes.push(`[mender] masked ${cleaned.masked.length} secret value(s) before you saw them (${[...new Set(cleaned.masked)].join(", ")}).`);
@@ -108,6 +110,45 @@ function untrusted(ctx: ToolContext, source: string, raw: string): { text: strin
 
 const tail = (s: string, n: number) => (s.length > n ? `…[${s.length - n} earlier chars cut]\n${s.slice(-n)}` : s);
 const head = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n…[${s.length - n} more chars cut]` : s);
+
+/**
+ * Resolve a worktree path at the filesystem level: every segment must exist with
+ * exactly this name (no case aliasing) and none may be a symbolic link, so a
+ * path can never land outside the checkout. Missing tail segments are a new file.
+ */
+function resolveFile(ctx: ToolContext, path: string): { rel: string; abs: string; exists: boolean } {
+  const p = jailPath(path);
+  if (!p.ok) throw new PolicyBlock([p.reason]);
+  const root = realpathSync(ctx.dir);
+  let cur = root;
+  for (const seg of p.path.split("/")) {
+    const names = lstatSync(cur).isDirectory() ? readdirSync(cur) : [];
+    if (!names.includes(seg)) {
+      if (names.some((n) => n.toLowerCase() === seg.toLowerCase())) throw new PolicyBlock([`${p.path}: use the exact on-disk name (only the letter case differs)`]);
+      return { rel: p.path, abs: join(root, p.path), exists: false };
+    }
+    cur = join(cur, seg);
+    if (lstatSync(cur).isSymbolicLink()) throw new PolicyBlock([`${p.path}: symbolic links are never followed`]);
+  }
+  return { rel: p.path, abs: cur, exists: true };
+}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => {
+      clearTimeout(t);
+      reject(signal.reason);
+    }, { once: true });
+  });
+
+/** Files changed in the worktree that are not in the index (tests that write to the checkout). */
+async function dirtyAfterRun(dir: string): Promise<string[]> {
+  const modified = (await git(["diff", "--name-only"], dir)).out.split("\n").filter(Boolean);
+  const untracked = (await git(["ls-files", "--others", "--exclude-standard"], dir)).out.split("\n").filter(Boolean);
+  return [...modified, ...untracked];
+}
 
 async function treeHash(dir: string) {
   await gitOk(["add", "-A"], dir);
@@ -164,7 +205,7 @@ const readIssue = defineTool({
       parts.push(`head ${i.head} @ ${i.head_sha?.slice(0, 7)} → base ${i.base}; checks: ${i.checks.map((c) => `#${c.id} ${c.conclusion ?? c.status}`).join(", ") || "none"}`);
       const scan = scanDiff(i.diff);
       findings = scan.length;
-      parts.push(formatFindings(scan));
+      parts.push(cleanInbound(formatFindings(scan), ctx.knownSecrets).text);
       parts.push(untrusted(ctx, `pull #${i.number} diff`, head(i.diff, 10_000)).text);
     }
     return {
@@ -182,7 +223,7 @@ const listFiles = defineTool({
   stage: () => "Diagnose",
   async run({ dir }, ctx) {
     const prefix = (dir ?? "").replace(/^\.\/?/, "").replace(/^\/+/, "");
-    const files = (await gitOk(["ls-files"], ctx.dir)).split("\n").filter((f) => f && f.startsWith(prefix));
+    const files = (await gitOk(["ls-files"], ctx.dir)).split("\n").filter((f) => f && f.startsWith(prefix) && !isSecretPath(f));
     return { text: files.slice(0, 300).join("\n") || "(no files)", summary: `${files.length} file(s)${dir ? ` under ${dir}` : ""}` };
   },
 });
@@ -193,11 +234,10 @@ const readFile = defineTool({
   schema: z.object({ path: z.string(), start_line: z.number().int().positive().optional(), end_line: z.number().int().positive().optional(), why }),
   stage: () => "Diagnose",
   async run({ path, start_line, end_line }, ctx) {
-    const p = jailPath(path);
-    if (!p.ok) throw new PolicyBlock([p.reason]);
-    const file = join(ctx.dir, p.path);
-    if (!existsSync(file)) return { text: `no such file: ${p.path}`, summary: `${p.path} (missing)` };
-    const lines = readFileSync(file, "utf8").split("\n");
+    const f = resolveFile(ctx, path);
+    const p = { path: f.rel };
+    if (!f.exists || !lstatSync(f.abs).isFile()) return { text: `no such file: ${p.path}`, summary: `${p.path} (missing)` };
+    const lines = readFileSync(f.abs, "utf8").split("\n");
     const start = Math.max(1, start_line ?? 1);
     const end = Math.min(lines.length, end_line ?? start + 399, start + 399);
     const numbered = lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)}  ${l}`).join("\n");
@@ -213,7 +253,7 @@ const searchCode = defineTool({
   stage: () => "Diagnose",
   async run({ query }, ctx) {
     const r = await git(["grep", "-n", "-I", "-F", "-e", query], ctx.dir);
-    const lines = r.out.split("\n").filter(Boolean);
+    const lines = r.out.split("\n").filter((l) => l && !isSecretPath(l.split(":")[0] ?? ""));
     const u = untrusted(ctx, "search results", lines.slice(0, 80).join("\n") || "(no matches)");
     return { text: u.text, summary: `“${query.slice(0, 40)}”: ${lines.length} match(es)` };
   },
@@ -229,9 +269,10 @@ const runTests = defineTool({
   stage: (ctx) => (ctx.state.touched.size > 0 ? "Verify" : "Reproduce"),
   async run({ env, filter }, ctx) {
     if (filter) {
-      const p = jailPath(filter);
-      if (!p.ok) throw new PolicyBlock([p.reason]);
+      if (filter.startsWith("-")) throw new PolicyBlock(["filter must be a test file path, not an option"]);
+      if (!resolveFile(ctx, filter).exists) return { text: `no such test file: ${filter}`, summary: `${filter}: missing` };
     }
+    const treeBefore = await treeHash(ctx.dir); // stages Mender's own edits; anything the run changes after this is the tests' doing
     const config = await trustedCiConfig(ctx.dir);
     const overrides = Object.fromEntries(Object.entries(env ?? {}).filter(([, v]) => v !== undefined)) as Record<string, string>;
     const runEnv = { ...config.env, ...overrides };
@@ -250,17 +291,34 @@ const runTests = defineTool({
     }
     const changesEnv = Object.entries(overrides).some(([k, v]) => config.env[k] !== v);
     const ciEquivalent = !filter && !changesEnv;
-    const tree = await treeHash(ctx.dir);
-    ctx.state.receipt = { tree, passed, ciEquivalent };
-    if (!passed && ctx.state.touched.size === 0) ctx.state.reproduced = true;
-    if (!passed && ciEquivalent && ctx.state.touched.size > 0) ctx.state.verifyFailures++;
+    const notes: string[] = [];
+    const dirty = await dirtyAfterRun(ctx.dir);
+    if (dirty.length) {
+      // A test that rewrites the checkout could hand us a receipt for code nobody reviewed. Undo and refuse.
+      await gitOk(["checkout-index", "-a", "-f"], ctx.dir);
+      await gitOk(["clean", "-fdq"], ctx.dir);
+      passed = false;
+      notes.push(`[mender] the test run changed ${dirty.length} file(s) in the checkout (${dirty.slice(0, 5).join(", ")}); they were restored and this run does not count.`);
+    }
     const summaryLine = out.join("\n").match(/(\d+) pass[\s\S]*?(\d+) fail/);
+    const passCount = summaryLine ? Number(summaryLine[1]) : null;
+    const total = summaryLine ? Number(summaryLine[1]) + Number(summaryLine[2]) : null;
+    if (ciEquivalent && total !== null && !dirty.length) ctx.state.baselineTotal ??= total;
+    const baseline = ctx.state.baselineTotal;
+    if (passed && ciEquivalent && baseline !== undefined && (passCount === null || passCount < baseline)) {
+      passed = false;
+      notes.push(`[mender] only ${passCount ?? "an unknown number of"} test(s) passed, fewer than the ${baseline} the suite had when this run started; this does not count as green.`);
+    }
+    ctx.state.receipt = { tree: treeBefore, passed, ciEquivalent };
+    if (!passed && ciEquivalent && ctx.state.touched.size === 0 && !dirty.length) ctx.state.reproduced = true;
+    if (!passed && ciEquivalent && ctx.state.touched.size > 0) ctx.state.verifyFailures++;
     const counts = summaryLine ? `${summaryLine[1]} pass, ${summaryLine[2]} fail` : passed ? "passed" : "failed";
     const u = untrusted(ctx, "test output", tail(out.join("\n"), 8000));
+    if (notes.length) u.text += `\n${notes.join("\n")}`;
     const envNote = changesEnv ? ` with ${Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join(" ")}` : " with the CI env";
     return {
       text: `${passed ? "PASSED" : "FAILED"}${envNote}${filter ? `, filter ${filter}` : ""}. Receipt: ${ciEquivalent ? (passed ? "valid for a PR (full suite, CI env)" : "full suite failed") : "not CI-equivalent (overrides or filter), does not count for a PR"}.\n${u.text}`,
-      summary: `${counts}${envNote}${filter ? ` · ${filter}` : ""}`,
+      summary: `${counts}${envNote}${filter ? ` · ${filter}` : ""}${notes.length ? " · refused: see notes" : ""}`,
       data: { passed, ciEquivalent, counts },
     };
   },
@@ -274,7 +332,7 @@ const editSchema = z.object({
 
 const applyPatch = defineTool({
   name: "apply_patch",
-  description: `Edit files in the worktree with exact find/replace edits. Policy (enforced in code): only after record_diagnosis decided "fix" and, for a CI failure, after run_tests reproduced it; at most ${limits.maxPatchFiles} files and ${limits.maxPatchLines} changed lines per run; no removing, skipping or focusing tests; no CI config; no install lifecycle scripts; no secret files; blocked after ${limits.maxPatchAttempts} failed verifications.`,
+  description: `Edit files in the worktree with exact find/replace edits. Policy (enforced in code): only after record_diagnosis decided "fix" and, for a CI failure, after run_tests reproduced it; at most ${limits.maxPatchFiles} files and ${limits.maxPatchLines} changed lines per run; existing test files are read-only (new test files are fine); no CI or test-runner config (bunfig.toml); no install lifecycle scripts; no secret files, symlinks or git internals; blocked after ${limits.maxPatchAttempts} failed verifications.`,
   schema: z.object({ edits: z.array(editSchema).min(1).max(8), why }),
   stage: () => "Patch",
   async run({ edits }, ctx) {
@@ -283,11 +341,13 @@ const applyPatch = defineTool({
     if (s.mustReproduce && !s.reproduced) throw new PolicyBlock(["reproduce the failure with run_tests before patching: no fix without a failing run in the sandbox"]);
     if (s.verifyFailures >= limits.maxPatchAttempts) throw new PolicyBlock([`${s.verifyFailures} verification runs failed; stop patching and report the diagnosis`]);
     const planned = new Map<string, { before: string | null; after: string }>();
+    const files = new Map<string, string>(); // rel -> abs
     for (const e of edits) {
-      const p = jailPath(e.path);
-      if (!p.ok) throw new PolicyBlock([p.reason]);
-      const file = join(ctx.dir, p.path);
-      const current = planned.get(p.path)?.after ?? (existsSync(file) ? readFileSync(file, "utf8") : null);
+      const f = resolveFile(ctx, e.path);
+      if (f.exists && !lstatSync(f.abs).isFile()) return { text: `${f.rel} is not a regular file`, summary: `${f.rel}: not a file` };
+      const p = { path: f.rel };
+      files.set(f.rel, f.abs);
+      const current = planned.get(p.path)?.after ?? (f.exists ? readFileSync(f.abs, "utf8") : null);
       let after: string;
       if (e.find === undefined) {
         if (current !== null) return { text: `${p.path} exists; use find/replace to edit it`, summary: `${p.path}: exists` };
@@ -318,7 +378,7 @@ const applyPatch = defineTool({
     if (total > limits.maxPatchLines) reasons.push(`patch would change ${total} lines against the failing commit (limit ${limits.maxPatchLines})`);
     if (reasons.length) throw new PolicyBlock(reasons);
     for (const [path, { after }] of planned) {
-      const file = join(ctx.dir, path);
+      const file = files.get(path) ?? join(ctx.dir, path);
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, after);
     }
@@ -363,17 +423,32 @@ const openPullRequest = defineTool({
     if (onMain.code !== 0) reasons.push("the failing commit is not on main (a contributor's branch): Mender never ships someone else's unreviewed commits; comment your diagnosis on their PR instead");
     const tree = await treeHash(ctx.dir);
     if (!s.receipt || s.receipt.tree !== tree || !s.receipt.passed || !s.receipt.ciEquivalent) reasons.push("no passing CI-equivalent run_tests receipt for the current tree: run the full suite with no overrides after your last edit");
-    const changes = (await gitOk(["diff", "--cached", "--name-only", s.baseSha], ctx.dir)).split("\n").filter(Boolean);
+    // Re-check exactly what would ship, not what apply_patch was asked to do: every changed
+    // file must be one Mender patched, every change must pass the patch policy, no secrets.
+    const changes = (await gitOk(["diff", "--cached", "--name-only", "-z", "--no-renames", s.baseSha], ctx.dir)).split("\0").filter(Boolean);
     if (changes.length === 0) reasons.push("nothing changed against the failing commit");
-    outbound(ctx, title, body);
+    let lines = 0;
+    for (const path of changes) {
+      if (!s.touched.has(path)) {
+        reasons.push(`${path} changed outside apply_patch`);
+        continue;
+      }
+      const now = (await git(["show", `:${path}`], ctx.dir)).out;
+      reasons.push(...checkFileChange(path, s.touched.get(path)?.trimEnd() ?? null, now));
+      lines += changedLines(s.touched.get(path) ?? null, `${now}\n`);
+    }
+    if (lines > limits.maxPatchLines) reasons.push(`the change is ${lines} lines (limit ${limits.maxPatchLines})`);
+    outbound(ctx, title, body, (await gitOk(["diff", "--cached", s.baseSha], ctx.dir)));
     if (reasons.length) throw new PolicyBlock(reasons);
     if (ctx.signal.aborted) throw ctx.signal.reason;
 
-    await gitOk(["checkout", "-q", "-b", branch], ctx.dir);
-    await gitOk(["commit", "-q", "-m", `${title}\n\nMender run ${ctx.runId}`], ctx.dir, identityEnv("mender"));
-    const sha = await gitOk(["rev-parse", "HEAD"], ctx.dir);
-    const push = await git(["push", "origin", `HEAD:refs/heads/${branch}`], ctx.dir, identityEnv("mender"));
+    // Commit without moving HEAD, so a refused push or a failed PR call leaves nothing to undo.
+    const commitTree = await gitOk(["commit-tree", tree, "-p", s.baseSha, "-m", `${title}\n\nMender run ${ctx.runId}`], ctx.dir, identityEnv("mender"));
+    const sha = commitTree.trim();
+    if (ctx.signal.aborted) throw ctx.signal.reason;
+    const push = await git(["push", "origin", `${sha}:refs/heads/${branch}`], ctx.dir, identityEnv("mender"));
     if (push.code !== 0) throw new PolicyBlock([`the forge's pre-receive hook refused the push: ${push.err.split("\n").find((l) => l.includes("forge:")) ?? push.err.slice(0, 200)}`]);
+    if (ctx.signal.aborted) throw ctx.signal.reason;
     const pr = await ctx.forge.openPull(title, body + footer(ctx), branch, ctx.signal);
     s.pr = { number: pr.number, branch, sha, conclusion: null };
     ctx.trace.emit("pr.opened", { call_id: ctx.callId, number: pr.number, branch, sha, files: changes });
@@ -381,15 +456,14 @@ const openPullRequest = defineTool({
     const deadline = Date.now() + limits.ciWaitMs;
     while (Date.now() < deadline) {
       const runs = await ctx.forge.checkRunsForSha(sha, ctx.signal);
-      const done = runs.find((r) => r.status === "completed");
+      const done = runs.find((r) => r.status === "completed" && r.source === "forge-ci" && r.ref === `refs/heads/${branch}`);
       if (done) {
         s.pr.conclusion = done.conclusion;
         ctx.trace.emit("pr.checked", { call_id: ctx.callId, number: pr.number, check_run: done.id, conclusion: done.conclusion });
         const log = done.conclusion === "success" ? "" : `\n${untrusted(ctx, `check-run #${done.id} log`, tail((await ctx.forge.checkRun(done.id, ctx.signal)).log ?? "", 4000)).text}`;
         return { text: `PR #${pr.number} opened from ${branch} @ ${sha.slice(0, 7)} (${changes.join(", ")}). Forge CI check #${done.id}: ${done.conclusion}.${log}`, summary: `PR #${pr.number} · forge CI ${done.conclusion}`, data: { pr: pr.number, conclusion: done.conclusion } };
       }
-      await new Promise((r) => setTimeout(r, 1000));
-      if (ctx.signal.aborted) throw ctx.signal.reason;
+      await sleep(1000, ctx.signal);
     }
     return { text: `PR #${pr.number} opened; the forge CI did not finish within ${limits.ciWaitMs / 1000} s.`, summary: `PR #${pr.number} · CI pending`, data: { pr: pr.number } };
   },
@@ -432,7 +506,17 @@ const finish = defineTool({
   stage: () => "Report",
   async run({ outcome, summary }, ctx) {
     const s = ctx.state;
-    if (outcome === "fixed" && s.pr?.conclusion !== "success") throw new PolicyBlock(['"fixed" needs an open PR whose forge CI passed; report a different outcome or keep working']);
+    if (outcome === "fixed" && s.pr?.conclusion !== "success") {
+      const next = s.pr
+        ? `PR #${s.pr.number}'s forge CI is ${s.pr.conclusion ?? "not finished"}: read its log, fix, or finish as "gave_up" with the reason`
+        : s.touched.size > 0
+          ? "your change is not shipped yet. Next: run_tests with no overrides and no filter, then open_pull_request, then finish"
+          : "nothing has been changed or shipped";
+      throw new PolicyBlock([`"fixed" needs an open PR whose forge CI passed: ${next}`]);
+    }
+    if (outcome === "gave_up" && s.touched.size > 0 && !s.pr && s.verifyFailures < limits.maxPatchAttempts) {
+      throw new PolicyBlock(["you have an unshipped change and verification attempts left: run_tests (full suite, no overrides), then open_pull_request. If it truly cannot ship, post why (comment or open_issue) and finish as diagnosed"]);
+    }
     if (outcome === "diagnosed" && s.comments + s.issues === 0) throw new PolicyBlock(['"diagnosed" needs a posted comment or issue']);
     s.finished = { outcome, summary };
     return { text: "run finished", summary: `${outcome}: ${summary.slice(0, 120)}` };

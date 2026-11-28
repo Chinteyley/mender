@@ -3,7 +3,11 @@
 import { join, resolve } from "node:path";
 
 const env = process.env;
-const num = (v: string | undefined, d: number) => (v === undefined || v === "" ? d : Number(v));
+/** A numeric setting; anything that is not a finite positive number falls back to the default (a NaN cap would disable it). */
+const num = (v: string | undefined, d: number) => {
+  const n = Number(v);
+  return v === undefined || v === "" || !Number.isFinite(n) || n <= 0 ? d : n;
+};
 
 export const ROOT = resolve(import.meta.dir, "..");
 export const SANDBOX = resolve(env.MENDER_SANDBOX_DIR ?? join(ROOT, "sandbox"));

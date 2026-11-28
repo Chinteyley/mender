@@ -6,6 +6,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { limits, model as modelConfig, paths } from "../config.ts";
 import { bareDir, gitOk } from "../git.ts";
+import { redact } from "../policy.ts";
 import { isolation } from "../sandbox.ts";
 import { ForgeClient } from "./forge.ts";
 import { type ChatMessage, type Model, ModelError, createModel } from "./model.ts";
@@ -25,12 +26,15 @@ export function newRunId() {
 
 export class Run {
   readonly id = newRunId();
-  readonly trace = new Trace(this.id);
+  /** Secrets the run must never write out or record: its own tokens, plus every value masked on the way in. */
+  readonly knownSecrets: string[] = [];
+  readonly trace = new Trace(this.id, (line) => redact(line, this.knownSecrets));
   private readonly abort = new AbortController();
   private readonly started = Date.now();
   private costUsd = 0;
   private tokens = { input: 0, output: 0 };
   private steps = 0;
+  private limitReason: string | null = null;
 
   constructor(
     readonly task: Task,
@@ -39,6 +43,14 @@ export class Run {
 
   get aborted() {
     return this.abort.signal.aborted;
+  }
+
+  /** Stop for a limit (not the kill switch): same abort path, recorded as "limit". */
+  private stopForLimit(reason: string) {
+    if (this.aborted) return;
+    this.limitReason = reason;
+    this.trace.emit("run.limit", { limit: reason });
+    this.abort.abort(new Error(reason));
   }
 
   kill(by: string) {
@@ -73,12 +85,15 @@ export class Run {
     let outcome: Outcome = "incomplete";
     let summary = "";
     let state: RunState | undefined;
+    // The time cap is a hard deadline, not a between-turns check: it aborts in-flight tests and model calls too.
+    const deadline = setTimeout(() => this.stopForLimit(`time limit (${limits.maxMinutes} min) reached`), limits.maxMinutes * 60_000);
     try {
       const { dir, sha } = await this.prepare();
       t.emit("workspace.ready", { dir, sha });
       const forge = new ForgeClient(this.task.repo);
       state = { baseSha: sha, touched: new Map(), verifyFailures: 0, mustReproduce: this.task.kind === "check_failed", reproduced: false, comments: 0, issues: 0, suspicious: 0 };
-      const knownSecrets = [forge.token, modelConfig.apiKey].filter(Boolean);
+      const knownSecrets = this.knownSecrets;
+      knownSecrets.push(...[forge.token, modelConfig.apiKey].filter(Boolean));
       const messages: ChatMessage[] = [
         { role: "system", content: SYSTEM_PROMPT },
         { role: "user", content: taskMessage(this.task) },
@@ -124,11 +139,20 @@ export class Run {
         }
 
         for (const [i, call] of turn.toolCalls.entries()) {
+          const cancelRest = (from: number) => {
+            for (const pending of turn.toolCalls.slice(from)) t.emit("tool.cancelled", { call_id: pending.id, tool: pending.function.name, reason: this.limitReason ?? "kill switch" });
+          };
           if (this.aborted) {
-            for (const pending of turn.toolCalls.slice(i)) t.emit("tool.cancelled", { call_id: pending.id, tool: pending.function.name, reason: "kill switch" });
+            cancelRest(i);
             break;
           }
-          const content = await this.dispatch(call.id, call.function.name, call.function.arguments, { runId: this.id, repo: this.task.repo, dir, forge, signal: this.abort.signal, trace: t, state, knownSecrets, callId: call.id });
+          let content: string;
+          try {
+            content = await this.dispatch(call.id, call.function.name, call.function.arguments, { runId: this.id, repo: this.task.repo, dir, forge, signal: this.abort.signal, trace: t, state, knownSecrets, callId: call.id });
+          } catch (err) {
+            cancelRest(i + 1); // dispatch recorded the call in flight as cancelled; the rest never start
+            throw err;
+          }
           messages.push({ role: "tool", tool_call_id: call.id, content });
           if (state.finished) {
             for (const rest of turn.toolCalls.slice(i + 1)) {
@@ -145,7 +169,10 @@ export class Run {
         summary = state.finished.summary;
       }
     } catch (err) {
-      if (this.aborted) {
+      if (this.limitReason) {
+        outcome = "limit";
+        summary = this.limitReason;
+      } else if (this.aborted) {
         outcome = "killed";
         summary = "stopped by the kill switch";
         t.emit("run.killed", { reason: String(this.abort.signal.reason) });
@@ -155,6 +182,7 @@ export class Run {
         t.emit("run.error", { message: summary, retryable: err instanceof ModelError ? err.retryable : undefined });
       }
     }
+    clearTimeout(deadline);
     t.emit("run.finished", {
       outcome,
       summary,
@@ -169,10 +197,10 @@ export class Run {
     return outcome;
   }
 
+  /** Checked before every model turn (one turn can overshoot the cost cap by its own price). */
   private limitHit(): string | null {
     if (this.steps >= limits.maxSteps) return `step limit (${limits.maxSteps}) reached`;
     if (this.costUsd >= limits.maxCostUsd) return `cost limit ($${limits.maxCostUsd}) reached`;
-    if (Date.now() - this.started > limits.maxMinutes * 60_000) return `time limit (${limits.maxMinutes} min) reached`;
     return null;
   }
 

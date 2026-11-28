@@ -25,15 +25,27 @@ export class Trace {
   readonly file: string;
   private seq = 0;
 
-  constructor(readonly run: string) {
+  constructor(
+    readonly run: string,
+    private readonly scrub: (line: string) => string = (line) => line,
+  ) {
     mkdirSync(TRACES, { recursive: true });
     this.file = join(TRACES, `${run}.jsonl`);
   }
 
   emit(type: string, data: Record<string, unknown> = {}): TraceEvent {
-    const e: TraceEvent = { ts: new Date().toISOString(), run: this.run, seq: ++this.seq, type, ...data };
-    appendFileSync(this.file, `${JSON.stringify(e)}\n`);
-    for (const l of listeners) l(e);
+    // Credentials are scrubbed before the event is written or streamed, so even a
+    // blocked comment that tried to carry one leaves no copy in the audit trail.
+    const line = this.scrub(JSON.stringify({ ts: new Date().toISOString(), run: this.run, seq: ++this.seq, type, ...data }));
+    appendFileSync(this.file, `${line}\n`);
+    const e = JSON.parse(line) as TraceEvent;
+    for (const l of listeners) {
+      try {
+        l(e);
+      } catch {
+        listeners.delete(l); // a closed monitor tab must never break a run
+      }
+    }
     return e;
   }
 }

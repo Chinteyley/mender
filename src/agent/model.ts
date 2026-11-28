@@ -45,6 +45,7 @@ const RETRY_DELAYS_MS = [1000, 3000, 8000];
 
 function sleep(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
     const t = setTimeout(resolve, ms);
     signal.addEventListener("abort", () => {
       clearTimeout(t);
@@ -105,7 +106,10 @@ export class OpenAICompatible implements Model {
     if (!choice?.message) throw new ModelError(`model returned no choice: ${data.error?.message ?? text.slice(0, 200)}`, true);
     return {
       content: choice.message.content ?? null,
-      toolCalls: choice.message.tool_calls ?? [],
+      // Providers differ; keep only well-formed calls so a malformed one cannot crash the loop.
+      toolCalls: (choice.message.tool_calls ?? []).filter(
+        (c): c is ToolCall => typeof c?.id === "string" && typeof c.function?.name === "string" && typeof c.function.arguments === "string",
+      ),
       usage: { input: data.usage?.prompt_tokens ?? 0, output: data.usage?.completion_tokens ?? 0 },
       finishReason: choice.finish_reason ?? "unknown",
     };

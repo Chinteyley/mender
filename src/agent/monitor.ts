@@ -55,7 +55,14 @@ const runs = new Map(); let state = { halt: { halted: false }, runs: [], intake:
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const short = (ref) => String(ref || "").replace("refs/heads/", "");
-async function loadRun(id) { if (!runs.has(id)) { const r = await fetch('/api/runs/' + id); runs.set(id, r.ok ? await r.json() : []); } }
+// Fetch a run's trace and merge it with any events that already arrived live, by sequence number.
+async function loadRun(id) {
+  if (runs.get(id)?.loaded) return;
+  const r = await fetch('/api/runs/' + id); const fetched = r.ok ? await r.json() : [];
+  const live = runs.get(id) || []; const seen = new Set(fetched.map((e) => e.seq));
+  const merged = fetched.concat(live.filter((e) => !seen.has(e.seq))).sort((a, b) => a.seq - b.seq);
+  merged.loaded = true; runs.set(id, merged);
+}
 function summarize(events) {
   const s = { calls: [], byId: {}, stageDone: new Set(), stage: null, blocked: 0, suspicious: 0, cost: 0, tokens: 0, steps: 0, start: null, end: null, started: null, diagnosis: null, pr: null, prCheck: null };
   for (const e of events) {
@@ -105,7 +112,7 @@ function render() {
   const calls = s.calls.filter((c) => c.tool).length;
   const fin = s.end ? '<div class="item end">' + outcomePill(s.end.outcome) + ' ' + esc(s.end.summary) + '</div>' : "";
   const diag = s.diagnosis ? '<div class="kv"><span class="dim">Category</span><code>' + esc(s.diagnosis.category) + '</code><span class="dim">Decision</span><code>' + esc(s.diagnosis.decision) + '</code></div><div class="body" style="padding-top:0">' + esc(s.diagnosis.root_cause) + '</div>' : '<div class="body dim">Not yet.</div>';
-  const prRow = s.pr ? '<span class="dim">PR</span><span><a href="http://127.0.0.1:${"$"}{FORGE_PORT}/ledger/pull/' + s.pr.number + '" target="_blank" rel="noopener">#' + s.pr.number + '</a> <code>' + esc(s.pr.branch) + '</code> ' + (s.prCheck ? checkPill({ status: "completed", conclusion: s.prCheck.conclusion }) : pill("amber", "CI running")) + '</span>' : '';
+  const prRow = s.pr ? '<span class="dim">PR</span><span><a href="http://127.0.0.1:${"$"}{FORGE_PORT}/' + esc(s.started?.trigger?.repo || 'ledger') + '/pull/' + s.pr.number + '" target="_blank" rel="noopener">#' + s.pr.number + '</a> <code>' + esc(s.pr.branch) + '</code> ' + (s.prCheck ? checkPill({ status: "completed", conclusion: s.prCheck.conclusion }) : pill("amber", "CI running")) + '</span>' : '';
   const mainRow = forge ? '<span class="dim">main</span><span>' + checkPill(forge.main) + ' <code>' + esc(forge.main ? forge.main.sha.slice(0,7) : "") + '</code></span>' : "";
   const guard = '<div class="kv"><span class="dim">Blocked</span><b style="color:' + (s.blocked ? 'var(--red)' : 'var(--text)') + '">' + s.blocked + '</b><span class="dim">Suspicious</span><b style="color:' + (s.suspicious ? 'var(--amber)' : 'var(--text)') + '">' + s.suspicious + ' line(s)</b><span class="dim">Sandbox</span><code>' + esc(s.started?.isolation || "") + '</code><span class="dim">Model</span><code>' + esc(s.started?.model || "") + '</code></div>';
   $("#view").innerHTML = (h.halted ? '<div class="banner">Halted by the kill switch. New webhooks are refused until resume.</div>' : '') +
@@ -121,13 +128,14 @@ async function refreshState() { const r = await fetch('/api/state'); state = awa
 async function refreshForge() { try { forge = await (await fetch('/api/forge')).json(); render(); } catch {} }
 document.addEventListener("click", async (ev) => { const a = ev.target.closest("a.run"); if (!a) return; ev.preventDefault(); selected = a.dataset.id; follow = selected === state.current; history.replaceState(null, "", "/runs/" + selected); await loadRun(selected); render(); });
 $("#kill").onclick = async () => { await fetch('/api/kill?by=monitor', { method: 'POST' }); await refreshState(); };
-$("#resume").onclick = async () => { await fetch('/api/resume', { method: 'POST' }); await refreshState(); };
+$("#resume").onclick = async () => { await fetch('/api/resume', { method: 'POST', headers: { 'x-mender-resume': '1' } }); await refreshState(); };
 const es = new EventSource('/api/stream');
 es.onmessage = async (m) => {
   const e = JSON.parse(m.data);
   if (e.run === "intake") { await refreshState(); return; }
   if (!runs.has(e.run)) runs.set(e.run, []);
   runs.get(e.run).push(e);
+  if (!runs.get(e.run).loaded) loadRun(e.run).then(render); // backfill whatever happened before this tab connected
   if (e.type === "run.started") { state.current = e.run; if (!state.runs.includes(e.run)) state.runs.unshift(e.run); if (follow) { selected = e.run; history.replaceState(null, "", "/runs/" + e.run); } }
   if (e.type === "run.finished") { state.current = null; refreshForge(); }
   if (e.type === "pr.checked" || e.type === "pr.opened") refreshForge();

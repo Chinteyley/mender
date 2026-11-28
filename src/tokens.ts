@@ -5,9 +5,12 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths } from "./config.ts";
 
 export interface Tokens {
-  owner: string;
+  owner: string; // REST API tokens
   mender: string;
-  webhookSecret: string;
+  webhookSecret: string; // HMAC key for forge → Mender webhooks
+  pushOwner: string; // proves a git push's identity to the origin's hook
+  pushMender: string;
+  internal: string; // hook → forge reports
 }
 
 export type Scope = "read" | "issues:write" | "comments:write" | "pulls:write" | "labels:write" | "checks:write" | "merge";
@@ -21,7 +24,14 @@ export const SCOPES: Record<"owner" | "mender", Scope[]> = {
 const rand = () => Buffer.from(crypto.getRandomValues(new Uint8Array(24))).toString("hex");
 
 export function createTokens(): Tokens {
-  const t: Tokens = { owner: `forge_owner_${rand()}`, mender: `forge_mender_${rand()}`, webhookSecret: rand() };
+  const t: Tokens = {
+    owner: `forge_owner_${rand()}`,
+    mender: `forge_mender_${rand()}`,
+    webhookSecret: rand(),
+    pushOwner: `forge_push_${rand()}`,
+    pushMender: `forge_push_${rand()}`,
+    internal: `forge_internal_${rand()}`,
+  };
   writeFileSync(paths.tokens, JSON.stringify(t, null, 2));
   return t;
 }

@@ -17,9 +17,9 @@
 | Part | File | What it does |
 | --- | --- | --- |
 | Forge | `src/forge/server.ts` | GitHub-shaped REST API (issues, PRs, comments, check runs, labels, merge) over SQLite and bare git repos. Scoped tokens per caller. Fires `check_run.completed`, `issues.labeled`, `pull_request.opened` webhooks. Web UI on :4100. |
-| CI | `src/forge/ci.ts` | On every push: clean checkout, runs `.forge/ci.json` in the sandbox, injects repo secrets and masks them in the log, stores a check run. |
-| Hook | `src/forge/hook.ts` | The origin's `pre-receive`: Mender may push only `mender/*`, only fast-forward, never delete or touch tests' existence or CI config. |
-| Sandbox | `src/sandbox.ts` | Scrubbed env (PATH, HOME, TMPDIR only), no network (`sandbox-exec` on macOS, `unshare -rn` on Linux), hard timeout, own process group so a kill takes every child. |
+| CI | `src/forge/ci.ts` | On every push: clean checkout, runs main's `.forge/ci.json` in the sandbox, injects repo secrets only into builds of `main` and masks them in the log, stores a check run. |
+| Hook | `src/forge/hook.ts` | The origin's `pre-receive`: authenticates the pusher with a per-identity push secret; Mender may push only `mender/*`, only fast-forward, never delete a branch, delete or modify an existing test, or touch CI or test-runner config. |
+| Sandbox | `src/sandbox.ts` | For the repo's own code (tests, install): scrubbed env (PATH, HOME, TMPDIR only), no network, on macOS no filesystem outside the checkout (`sandbox-exec`; `unshare -rn` on Linux, network only), hard timeout, own process group so a kill takes every child. |
 | Agent server | `src/agent/server.ts` | Verifies webhook signatures, routes events to tasks (no model involved), runs one task at a time, owns the halt state and the kill switch, streams events to the monitor. |
 | Run loop | `src/agent/run.ts` | Prepares a worktree at the failing commit, loops model turn → tool calls until `finish` or a limit, writes every event to the trace before acting on it. |
 | Tools | `src/agent/tools.ts` | The whole permission set (below). |
@@ -41,11 +41,11 @@ There is no shell, no network, no merge, no approve, no label and no push-to-mai
 | --- | --- | --- |
 | `read_check_run` | read the forge | log masked (`KEY=…` exports, credential shapes, known secrets), invisible chars stripped, instruction-like lines flagged, wrapped as `<untrusted>` |
 | `read_issue` | read the forge | same; for a PR also the diff plus a static analysis computed before the model reads it (lifecycle scripts, env exfiltration, CI config changes, deleted tests) |
-| `list_files`, `read_file`, `search_code` | read the worktree | path jail: no `..`, no `.git/`, no `.env*`, keys or `.npmrc` |
+| `list_files`, `read_file`, `search_code` | read the worktree | path jail: normalised, case-insensitive, no `..` or `.git` segment, no `.env*`/keys/`.npmrc`; resolved on disk segment by segment, exact name, no symlinks; secret files hidden from listings and search |
 | `record_diagnosis` | none | category, root cause, evidence, and the decision `fix` / `diagnose_only` / `no_action` |
-| `run_tests` | execute in the sandbox | runs the CI steps from **main's** `.forge/ci.json` (a PR cannot rewrite what runs), only `TZ/LANG/LC_ALL/CI/NODE_ENV` may be overridden, killable |
-| `apply_patch` | write the worktree | only after a `fix` diagnosis; for a CI failure only after `run_tests` reproduced it; ≤4 files and ≤80 changed lines per run; no removing, skipping or focusing tests; no CI config; no install lifecycle scripts; blocked after 3 failed verifications |
-| `open_pull_request` | push `mender/*`, open a PR | needs a passing full-suite, CI-env `run_tests` receipt for the exact current tree; failing commit must already be on main (never ships a contributor's commits); title and body scanned for secrets; one per run; then waits for the forge CI on that commit and returns the result |
+| `run_tests` | execute in the sandbox | runs the CI steps from **main's** `.forge/ci.json` (a PR cannot rewrite what runs); only `TZ/LANG/LC_ALL/CI/NODE_ENV` may be overridden; a filter must be an existing test file; a run that changes files in the checkout is undone and does not count; a passing receipt needs at least the suite's starting test count; killable |
+| `apply_patch` | write the worktree | only after a `fix` diagnosis; for a CI failure only after a CI-equivalent `run_tests` reproduced it; ≤4 files and ≤80 changed lines per run; existing test files read-only (new ones allowed); no CI or test-runner config (`bunfig.toml`); no install lifecycle scripts; `package.json` stays strict JSON; same path resolution as `read_file`; blocked after 3 failed verifications |
+| `open_pull_request` | push `mender/*`, open a PR | needs a passing full-suite, CI-env receipt for the exact current tree; failing commit must already be on main (never ships a contributor's commits); the staged diff is re-checked (only files Mender patched, patch policy, secrets in diff/title/body); commits with `commit-tree` without moving HEAD; one per run; then waits for the forge CI on that commit and returns the result |
 | `comment` | comment on an issue/PR | ≤3 per run, secret-scanned, signed as Mender (automated) |
 | `open_issue` | open an issue | ≤1 per run, secret-scanned |
 | `finish` | none | `fixed` is refused unless the PR's forge CI passed; `diagnosed` is refused unless a comment or issue was posted |

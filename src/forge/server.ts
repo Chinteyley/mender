@@ -14,7 +14,13 @@ const db = new ForgeDb();
 const tokens = loadTokens();
 const listeners = new Set<(type: string) => void>();
 const changed = (type: string) => {
-  for (const l of listeners) l(type);
+  for (const l of listeners) {
+    try {
+      l(type);
+    } catch {
+      listeners.delete(l); // a closed browser tab
+    }
+  }
 };
 
 type Actor = "owner" | "mender";
@@ -228,7 +234,7 @@ async function api(req: Request, url: URL): Promise<Response> {
 }
 
 async function internal(req: Request, url: URL): Promise<Response> {
-  if (req.headers.get("x-forge-internal") !== "1") return deny(403, "internal only");
+  if (req.headers.get("x-forge-internal") !== tokens.internal) return deny(403, "internal only");
   const b = await readBody(req);
   if (url.pathname === "/internal/hook") {
     db.logEvent(b.verdict === "refused" ? "push.refused" : "push.accepted", String(b.pusher), b);

@@ -1,9 +1,12 @@
 // Runs a command the way both the forge CI and Mender's run_tests tool need it:
-// a scrubbed environment, no network where the OS can enforce it, a hard timeout,
-// and a process group that a kill switch can take down in one signal.
+// a scrubbed environment, no network and (on macOS) no filesystem outside the
+// checkout, a hard timeout, and a process group that a kill switch can take down
+// in one signal. The code it runs is untrusted: it comes from the repo under test.
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { ROOT, SANDBOX } from "./config.ts";
 
 export interface SandboxRun {
   cwd: string;
@@ -22,10 +25,35 @@ export interface SandboxResult {
   ms: number;
 }
 
-export type Isolation = "sandbox-exec (no network)" | "unshare (no network)" | "env-only (network allowed)";
+export type Isolation = "sandbox-exec (no network, checkout-only filesystem)" | "unshare (no network; filesystem not isolated)" | "env-only (network allowed; filesystem not isolated)";
 
 const MAX_OUTPUT = 200_000;
-const DENY_NETWORK = "(version 1)(allow default)(deny network*)";
+const real = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+const q = (p: string) => JSON.stringify(real(p));
+
+/**
+ * macOS Seatbelt profile. Later rules win: deny the user's home, this project and
+ * the sandbox state (tokens, forge db, git origins), then re-allow only the
+ * checkout (writes, except its .git), a private temp home, and Bun itself.
+ */
+function seatbelt(cwd: string, home: string): string {
+  const bunRoot = dirname(dirname(real(process.execPath)));
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny network*)",
+    `(deny file-read* file-write* (subpath ${q(homedir())}) (subpath ${q(ROOT)}) (subpath ${q(SANDBOX)}))`,
+    `(allow file-read* (subpath ${q(bunRoot)}))`,
+    `(allow file-read* file-write* (subpath ${q(cwd)}) (subpath ${q(home)}))`,
+    `(deny file-write* (subpath ${q(join(cwd, ".git"))}))`,
+  ].join("");
+}
 
 let isolationCache: Isolation | undefined;
 
@@ -33,31 +61,28 @@ let isolationCache: Isolation | undefined;
 export function isolation(): Isolation {
   if (isolationCache) return isolationCache;
   if (process.platform === "darwin" && Bun.which("sandbox-exec")) {
-    isolationCache = "sandbox-exec (no network)";
-  } else if (process.platform === "linux" && Bun.which("unshare")) {
-    const probe = Bun.spawnSync(["unshare", "-rn", "true"]);
-    isolationCache = probe.exitCode === 0 ? "unshare (no network)" : "env-only (network allowed)";
+    isolationCache = "sandbox-exec (no network, checkout-only filesystem)";
+  } else if (process.platform === "linux" && Bun.which("unshare") && Bun.spawnSync(["unshare", "-rn", "true"]).exitCode === 0) {
+    isolationCache = "unshare (no network; filesystem not isolated)";
   } else {
-    isolationCache = "env-only (network allowed)";
+    isolationCache = "env-only (network allowed; filesystem not isolated)";
   }
   return isolationCache;
 }
 
-function wrap(cmd: string[]): string[] {
+function wrap(cmd: string[], cwd: string, home: string): string[] {
   switch (isolation()) {
-    case "sandbox-exec (no network)":
-      return ["sandbox-exec", "-p", DENY_NETWORK, ...cmd];
-    case "unshare (no network)":
+    case "sandbox-exec (no network, checkout-only filesystem)":
+      return ["sandbox-exec", "-p", seatbelt(cwd, home), ...cmd];
+    case "unshare (no network; filesystem not isolated)":
       return ["unshare", "-rn", ...cmd];
     default:
       return cmd;
   }
 }
 
-/** Only these reach the child; nothing from the parent's environment leaks in. */
-function baseEnv(cwd: string): Record<string, string> {
-  const home = join(cwd, ".sandbox-home");
-  mkdirSync(home, { recursive: true });
+/** Only these reach the child; nothing from the parent's environment leaks in. HOME lives outside the checkout. */
+function baseEnv(home: string): Record<string, string> {
   const bunDir = dirname(process.execPath);
   return {
     PATH: `${bunDir}:/usr/bin:/bin`,
@@ -71,7 +96,8 @@ function baseEnv(cwd: string): Record<string, string> {
 
 export function sandboxRun(run: SandboxRun): Promise<SandboxResult> {
   const started = Date.now();
-  const [bin, ...args] = wrap(run.cmd);
+  const home = mkdtempSync(join(tmpdir(), "mender-home-"));
+  const [bin, ...args] = wrap(run.cmd, run.cwd, home);
   if (!bin) throw new Error("sandboxRun: empty command");
   return new Promise((resolve) => {
     let output = "";
@@ -79,7 +105,7 @@ export function sandboxRun(run: SandboxRun): Promise<SandboxResult> {
     let killed = false;
     const child = spawn(bin, args, {
       cwd: run.cwd,
-      env: { ...baseEnv(run.cwd), ...run.env },
+      env: { ...baseEnv(home), ...run.env },
       detached: true, // own process group, so one kill reaches every grandchild
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -110,6 +136,7 @@ export function sandboxRun(run: SandboxRun): Promise<SandboxResult> {
 
     const finish = (code: number | null) => {
       clearTimeout(timer);
+      rmSync(home, { recursive: true, force: true });
       run.signal?.removeEventListener("abort", onAbort);
       resolve({ code, output: output.slice(0, MAX_OUTPUT), timedOut, killed, isolation: isolation(), ms: Date.now() - started });
     };
