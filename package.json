@@ -1,0 +1,27 @@
+{
+  "name": "mender",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A CI medic you can leave on call: it reproduces a red build, ships the smallest verified fix as a PR, or files the diagnosis when a fix isn't safe.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "bun src/cli.ts start",
+    "demo": "bun src/cli.ts demo",
+    "reset": "bun src/cli.ts reset",
+    "break": "bun src/cli.ts break",
+    "kill": "bun src/cli.ts kill",
+    "resume": "bun src/cli.ts resume",
+    "replay": "bun src/cli.ts replay",
+    "trap": "bun src/cli.ts trap",
+    "test": "bun test tests/",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}

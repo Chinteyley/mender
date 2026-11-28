@@ -1,0 +1,6 @@
+{
+  "name": "test",
+  "env": { "CI": "true", "TZ": "Pacific/Auckland" },
+  "secrets": ["SIGNING_KEY"],
+  "steps": [["bun", "install", "--ignore-scripts"], ["bun", "test"]]
+}
