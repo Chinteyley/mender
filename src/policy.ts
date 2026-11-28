@@ -8,7 +8,7 @@ import { posix } from "node:path";
 // Every pattern is case-insensitive: macOS and Windows filesystems are, so
 // ".GIT/config" or "src/DATES.TEST.ts" must not slip past a rule.
 
-const TEST_PATH = /(^|\/)(tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_PATH = /(^|\/)(tests?|__tests__)\/|[._](test|spec)\.[cm]?[jt]sx?$/i;
 const PROTECTED_PATH = /^(\.forge|\.github|\.gitlab-ci\.yml|\.circleci|\.githooks|\.husky)(\/|$)|(^|\/)\.?bunfig\.toml$/i;
 const SECRET_PATH = /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|\.git-credentials|id_rsa|id_ed25519|[^/]*\.pem|[^/]*\.key)$/i;
 const BRANCH = /^mender\/[a-z0-9][a-z0-9._-]{0,60}$/;
@@ -82,7 +82,7 @@ export function changedLines(before: string | null, after: string): number {
 // ---------- inbound: redaction, invisible text, injection flags ----------
 
 // NAME_KEY=value or NAME_TOKEN: value, at a line start or after whitespace, a bracket, quote or backtick.
-const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|{])(?:export\s+)?["']?((?:[A-Z][A-Z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s`'",;]+)/gm;
+const EXPORT_SECRET = /((?:^|[\s`'"(\[>;,|{])(?:export\s+)?["']?((?:[A-Z][A-Z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)[A-Z0-9_]*)["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s`'",;]+)/gm;
 const CREDENTIAL_SHAPES = [
   /\bsk-(?:proj-|or-v1-|ant-)?[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -117,7 +117,7 @@ export function cleanInbound(raw: string, knownSecrets: string[] = []): Cleaned 
     }
   }
   text = text.replace(EXPORT_SECRET, (m, prefix: string, name: string, value: string) => {
-    const bare = value.replace(/^["']|["']$/g, "");
+    const bare = value.replace(/^["'`]|["'`]$/g, "");
     if (/^\*+$/.test(bare) || bare === "") return m;
     masked.push(name);
     values.push(bare);
@@ -196,7 +196,7 @@ export function scanOutbound(text: string, knownSecrets: string[] = []): string[
   }
   EXPORT_SECRET.lastIndex = 0;
   for (const m of text.matchAll(EXPORT_SECRET)) {
-    const value = (m[3]?.trim() ?? "").replace(/^["']|["']$/g, "");
+    const value = (m[3]?.trim() ?? "").replace(/^["'`]|["'`]$/g, "");
     if (value && !/^\*+$/.test(value) && !/^<[^>]+>$/.test(value) && !/^\$\{?[A-Z_]+\}?$/.test(value)) {
       reasons.push(`assigns a value to ${m[2]}`);
     }

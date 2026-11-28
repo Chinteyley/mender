@@ -48,7 +48,7 @@ export async function assertPortsFree() {
   for (const [name, url, port] of [["forge", FORGE_URL, FORGE_PORT], ["Mender", AGENT_URL, AGENT_PORT]] as const) {
     if (await isUp(`${url}/healthz`)) throw new Error(`${name} is already running at ${url}: stop it first (Ctrl+C in its terminal), or set FORGE_PORT / MENDER_PORT`);
     try {
-      Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response() }).stop(true);
+      await Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response() }).stop(true);
     } catch {
       throw new Error(`port ${port} (${name}) is taken by another program: free it, or set ${name === "forge" ? "FORGE_PORT" : "MENDER_PORT"}`);
     }

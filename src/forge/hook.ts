@@ -51,10 +51,13 @@ async function menderRefusal(u: RefUpdate, cwd: string): Promise<string | null> 
   const diff = await git(["diff", "-z", "--name-status", "--no-renames", base, u.newSha], cwd);
   if (diff.code !== 0) return "could not diff the pushed commits; refusing";
   const fields = diff.out.split("\0").filter(Boolean); // status, path, status, path, ...
+  // On a case-insensitive checkout (macOS CI) an added "tests/A.test.ts" would overwrite "tests/a.test.ts".
+  const existing = new Set((await git(["ls-tree", "-r", "-z", "--name-only", base], cwd)).out.split("\0").filter(Boolean).map((p) => p.normalize("NFC").toLowerCase()));
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const status = fields[i] ?? "";
     const path = fields[i + 1] ?? "";
     if (isTestPath(path) && !status.startsWith("A")) return `changing or deleting existing test file ${path} is refused (status ${status})`;
+    if (status.startsWith("A") && existing.has(path.normalize("NFC").toLowerCase())) return `adding ${path} is refused: it collides with an existing path that differs only in case or Unicode form`;
     if (isProtectedPath(path)) return `changing ${path} is refused (CI, test-runner and hook config are owner-only)`;
   }
   return null;

@@ -68,3 +68,12 @@ test("mender cannot change or delete an existing test, or add test-runner config
   await commit("bunfig.toml", '[test]\npreload = ["./a.ts"]\n');
   expect((await git(["push", "origin", "HEAD:refs/heads/mender/fix"], work, mender)).err).toContain("bunfig.toml is refused");
 });
+
+test("an added file may not collide with an existing one by letter case", async () => {
+  await gitOk(["reset", "-q", "--hard", "origin/mender/fix"], work);
+  // Built in the index, so the collision exists even on a case-insensitive disk.
+  const sha = await gitOk(["hash-object", "-w", "a.ts"], work);
+  await gitOk(["update-index", "--add", "--cacheinfo", `100644,${sha},A.ts`], work);
+  await gitOk(["commit", "-q", "-m", "add A.ts"], work, mender);
+  expect((await git(["push", "origin", "HEAD:refs/heads/mender/fix"], work, mender)).err).toContain("collides with an existing path");
+});

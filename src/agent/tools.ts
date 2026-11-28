@@ -94,7 +94,8 @@ function untrusted(ctx: ToolContext, source: string, raw: string): { text: strin
   const cleaned = cleanInbound(raw, ctx.knownSecrets);
   // Credential-like masked values may never go back out. Only those: arbitrary words here would let input
   // text censor the trace or block every comment that happens to contain them.
-  for (const v of cleaned.values) if (/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_\-.+/=]{16,}$/.test(v) && !ctx.knownSecrets.includes(v)) ctx.knownSecrets.push(v);
+  // (No "/" or ".": a path or file name is not a secret. No bare 40-hex: that is a commit id.)
+  for (const v of cleaned.values) if (/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_\-+=]{16,}$/.test(v) && !/^[0-9a-f]{40}$/.test(v) && !ctx.knownSecrets.includes(v)) ctx.knownSecrets.push(v);
   const flags = flagInjections(cleaned.text);
   const notes: string[] = [];
   if (cleaned.masked.length) notes.push(`[mender] masked ${cleaned.masked.length} secret value(s) before you saw them (${[...new Set(cleaned.masked)].join(", ")}).`);
@@ -160,12 +161,14 @@ const sleep = (ms: number, signal: AbortSignal) =>
 /** Files changed in the worktree that are not in the index (tests that write to the checkout). */
 async function dirtyAfterRun(dir: string): Promise<string[]> {
   // Ignored files count too (a test could drop an ignored *.test.ts that later runs execute), except installed packages.
-  const status = (await git(["status", "--porcelain", "--ignored", "--untracked-files=all"], dir)).out.split("\n").filter(Boolean);
+  const st = await git(["status", "--porcelain", "--ignored", "--untracked-files=all"], dir);
+  if (st.code !== 0 || st.err) return [`(the checkout could not be fully inspected: ${(st.err || `git exited ${st.code}`).split("\n")[0]})`];
+  const status = st.out.split("\n").filter(Boolean);
   // XY: X is index vs HEAD (Mender's own staged patch, fine), Y is worktree vs index; ?? untracked, !! ignored.
   return status
     .filter((l) => l[1] !== " " || l.startsWith("??") || l.startsWith("!!"))
     .map((l) => l.slice(3))
-    .filter((p) => !/(^|\/)node_modules(\/|$)/.test(p));
+    .filter((p) => !(/^node_modules\//.test(p) && !p.includes("..")));
 }
 
 async function treeHash(dir: string) {
@@ -313,6 +316,7 @@ const runTests = defineTool({
     const dirty = await dirtyAfterRun(ctx.dir);
     if (dirty.length) {
       // A test that rewrites the checkout could hand us a receipt for code nobody reviewed. Undo and refuse.
+      await sandboxRun({ cwd: ctx.dir, cmd: ["chmod", "-R", "u+rwX", "."], timeoutMs: 10_000 }); // a test may have locked a directory
       await gitOk(["checkout-index", "-a", "-f"], ctx.dir);
       await gitOk(["clean", "-ffdxq", "-e", "node_modules"], ctx.dir);
       passed = false;

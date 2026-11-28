@@ -19,6 +19,14 @@ export type Outcome = "fixed" | "diagnosed" | "blocked" | "no_action" | "gave_up
 
 const MAX_NUDGES = 2;
 
+function scrubArgs(args: string, knownSecrets: string[]): string {
+  try {
+    return JSON.stringify(redactDeep(JSON.parse(args), knownSecrets));
+  } catch {
+    return args; // not JSON: the event-level scrub still applies to the raw string
+  }
+}
+
 export function newRunId() {
   const d = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
   return `run-${d}-${Buffer.from(crypto.getRandomValues(new Uint8Array(2))).toString("hex")}`;
@@ -120,7 +128,8 @@ export class Run {
         t.emit("model.response", {
           step: this.steps,
           content: turn.content,
-          tool_calls: turn.toolCalls,
+          // Arguments are a JSON string; scrub them as parsed values so an escaped secret cannot slip through.
+          tool_calls: turn.toolCalls.map((c) => ({ ...c, function: { ...c.function, arguments: scrubArgs(c.function.arguments, this.knownSecrets) } })),
           finish_reason: turn.finishReason,
           usage: turn.usage,
           cost_usd: cost,
