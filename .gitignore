@@ -1,0 +1,8 @@
+node_modules/
+sandbox/
+.env
+.env.*
+!.env.example
+.DS_Store
+traces/live/
+traces/run-*.jsonl

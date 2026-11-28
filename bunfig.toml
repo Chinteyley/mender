@@ -1,0 +1,3 @@
+[test]
+# `bun test` runs Mender's own tests only, not the seed repo or sandbox checkouts.
+root = "tests"
