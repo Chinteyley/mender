@@ -38,5 +38,6 @@ Each run writes `traces/<run>.jsonl` (append-only, written before each action is
 
 - Network isolation depends on the host: `sandbox-exec` (macOS) and `unshare -rn` (Linux) are used when present; otherwise tests run with a scrubbed env but **with** network, and the trace says `env-only (network allowed)`.
 - The hook identifies the pusher from an env var set by the local tooling. A real forge would use the authenticated user; in this sandbox anyone with shell access to the machine could claim to be the owner.
+- Both servers bind to `127.0.0.1` only and trust the machine: the forge's `/internal/*` hook endpoints check a header, not a secret, and Mender's `/api/kill` and `/api/resume` take no token. Webhooks into Mender are HMAC-signed and verified.
 - The injection flags are a pattern list. They miss paraphrased injections (see `tests/trap-pack/RESULTS.md`); the tool set, not the flags, is what keeps those harmless.
 - Mender only reads and writes text; it does not judge whether a correct-looking fix is the right product decision. That is why it opens a PR and never merges.
